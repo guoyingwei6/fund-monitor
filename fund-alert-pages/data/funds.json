@@ -1,7 +1,70 @@
 {
-  "updated_at": "2026-12-23 01:47:34",
+  "updated_at": "2026-12-24 01:40:54",
   "source": "notion",
   "funds": [
+    {
+      "code": "002079",
+      "name": "前海开源中国稀缺资产灵活配置混合C",
+      "layer": "股票层",
+      "upPct": 1.5,
+      "downPct": 1.5,
+      "enabled": true,
+      "source": "notion"
+    },
+    {
+      "code": "004597",
+      "name": "南方中证银行ETF发起联接A",
+      "layer": "股票层",
+      "upPct": 1.5,
+      "downPct": 1.5,
+      "enabled": true,
+      "source": "notion"
+    },
+    {
+      "code": "018463",
+      "name": "德邦稳盈增长灵活配置混合C",
+      "layer": "股票层",
+      "upPct": 1.5,
+      "downPct": 1.5,
+      "enabled": true,
+      "source": "notion"
+    },
+    {
+      "code": "002611",
+      "name": "博时黄金ETF联接C",
+      "layer": "股票层",
+      "upPct": 1.5,
+      "downPct": 1.5,
+      "enabled": true,
+      "source": "notion"
+    },
+    {
+      "code": "025491",
+      "name": "平安中证卫星产业ETF联接C",
+      "layer": "股票层",
+      "upPct": 1.5,
+      "downPct": 1.5,
+      "enabled": true,
+      "source": "notion"
+    },
+    {
+      "code": "160213",
+      "name": "国泰纳斯达克100指数(QDII)",
+      "layer": "股票层",
+      "upPct": 2.0,
+      "downPct": 2.0,
+      "enabled": true,
+      "source": "notion"
+    },
+    {
+      "code": "260108",
+      "name": "景顺长城新兴成长混合A",
+      "layer": "股票层",
+      "upPct": 1.5,
+      "downPct": 1.5,
+      "enabled": true,
+      "source": "notion"
+    },
     {
       "code": "000015",
       "name": "华夏纯债债券A",
