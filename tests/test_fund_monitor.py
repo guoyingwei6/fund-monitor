@@ -315,6 +315,40 @@ class FundMonitorTest(unittest.TestCase):
         self.assertEqual(results[1]["suggestion"], "待确认")
         self.assertEqual(results[1]["rebalance_amount"], 0)
 
+    def test_calculate_rebalancing_small_satellite_exit_marked_sell(self) -> None:
+        from fund_monitor import apply_dca_suggestions
+
+        funds = [
+            {
+                "fund_code": "018463",
+                "fund_name": "小额卫星清退基金",
+                "asset_layer": "股票层",
+                "role": "卫星清退",
+                "current_value": 200.0,
+                "target_pct": 0.0,
+                "has_target": True,
+            },
+            {
+                "fund_code": "002611",
+                "fund_name": "已清零卫星基金",
+                "asset_layer": "股票层",
+                "role": "卫星清退",
+                "current_value": 0.0,
+                "target_pct": 0.0,
+                "has_target": True,
+            },
+        ]
+        results = calculate_rebalancing(funds, 10000.0)
+        results = apply_dca_suggestions(results, 12.69, 1.34, 21.48, 1.89)
+
+        self.assertEqual(results[0]["suggestion"], "建议卖出")
+        self.assertAlmostEqual(results[0]["rebalance_amount"], 200.0)
+        self.assertEqual(results[0]["dca_suggestion"], "暂停")
+
+        self.assertEqual(results[1]["suggestion"], "持有")
+        self.assertAlmostEqual(results[1]["rebalance_amount"], 0.0)
+        self.assertEqual(results[1]["dca_suggestion"], "暂停")
+
     def test_fund_valuation_signal_sp500(self) -> None:
         from fund_monitor import fund_valuation_signal
 

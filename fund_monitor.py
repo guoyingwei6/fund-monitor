@@ -1092,7 +1092,11 @@ def calculate_rebalancing(funds: list, total_value: float) -> list:
         elif target_pct == 0:
             deviation = current_pct
             rebalance_amount = current_value
-            suggestion = "建议卖出" if current_pct > REBALANCE_THRESHOLD else "持有"
+            role = (fund.get("role") or "").strip()
+            if role in {"卫星清退", "待清退"}:
+                suggestion = "建议卖出" if current_value > 0 else "持有"
+            else:
+                suggestion = "建议卖出" if current_pct > REBALANCE_THRESHOLD else "持有"
         else:
             deviation = current_pct - target_pct  # 正值=超配，负值=低配
             rebalance_amount = deviation * total_value
