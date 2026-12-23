@@ -61,40 +61,43 @@ class FundIntradayAlertTest(unittest.TestCase):
         sat = date(2026, 9, 12)
         self.assertFalse(is_cn_trade_day(sat))
 
-    @patch("fund_intraday_alert.requests.post")
-    def test_send_bark_alert_post_success(self, mock_post: MagicMock) -> None:
+    @patch("fund_intraday_alert.requests.get")
+    def test_send_bark_alert_get_success(self, mock_get: MagicMock) -> None:
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        mock_post.return_value = mock_resp
+        mock_resp.json.return_value = {"code": 200, "message": "success"}
+        mock_get.return_value = mock_resp
 
         with patch("fund_intraday_alert.BARK_URL", "https://bark.example.com/TEST_KEY/Body"):
             ok = send_bark_alert("测试标题", "测试内容")
             self.assertTrue(ok)
-            mock_post.assert_called_once()
-            call_args, call_kwargs = mock_post.call_args
-            self.assertEqual(call_args[0], "https://bark.example.com/push")
-            json_data = call_kwargs["json"]
-            self.assertEqual(json_data["device_key"], "TEST_KEY")
-            self.assertEqual(json_data["title"], "测试标题")
-            self.assertEqual(json_data["body"], "测试内容")
-            self.assertEqual(json_data["url"], "https://guoyingwei6.github.io/fund-monitor/")
+            mock_get.assert_called_once()
+            endpoint = mock_get.call_args[0][0]
+            self.assertIn("https://bark.example.com/TEST_KEY/", endpoint)
+            self.assertEqual(mock_get.call_args[1]["allow_redirects"], False)
+            self.assertEqual(
+                mock_get.call_args[1]["params"]["url"],
+                "https://guoyingwei6.github.io/fund-monitor/",
+            )
 
     @patch("fund_intraday_alert.requests.get")
-    @patch("fund_intraday_alert.requests.post")
-    def test_send_bark_alert_post_fallback_to_get(
-        self, mock_post: MagicMock, mock_get: MagicMock
+    def test_send_bark_alert_rejects_bad_status_or_business_code(
+        self, mock_get: MagicMock
     ) -> None:
-        # 模拟 POST 失败，降级为 GET
-        mock_post.side_effect = Exception("POST connection error")
-        mock_get_resp = MagicMock()
-        mock_get_resp.status_code = 200
-        mock_get.return_value = mock_get_resp
+        bad_biz = MagicMock()
+        bad_biz.status_code = 200
+        bad_biz.json.return_value = {"code": 400, "message": "bad request"}
+        mock_get.return_value = bad_biz
 
         with patch("fund_intraday_alert.BARK_URL", "https://bark.example.com/TEST_KEY/Body"):
-            ok = send_bark_alert("标题", "内容")
-            self.assertTrue(ok)
-            mock_get.assert_called_once()
-            self.assertEqual(mock_get.call_args[1]["params"]["url"], "https://guoyingwei6.github.io/fund-monitor/")
+            self.assertFalse(send_bark_alert("标题", "内容"))
+
+        bad_http = MagicMock()
+        bad_http.status_code = 500
+        mock_get.return_value = bad_http
+
+        with patch("fund_intraday_alert.BARK_URL", "https://bark.example.com/TEST_KEY/Body"):
+            self.assertFalse(send_bark_alert("标题", "内容"))
 
     def test_state_save_and_load(self) -> None:
         with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
