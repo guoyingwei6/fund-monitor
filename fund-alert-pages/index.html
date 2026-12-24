@@ -450,12 +450,14 @@
   }
   paintIcons(document);
 
-  /* ── 默认配置：Notion 中的四只持仓 ───────────── */
+  /* ── 默认配置：Notion 主线持仓兜底 ───────────── */
   var DEFAULT_FUNDS = [
     { code: "000015", name: "华夏纯债债券A", layer: "债券层", upPct: 0.5, downPct: 0.5, enabled: true, source: "notion" },
     { code: "022459", name: "易方达中证A500ETF联接A", layer: "股票层", upPct: 1.5, downPct: 1.5, enabled: true, source: "notion" },
-    { code: "016452", name: "南方纳斯达克100指数发起(QDII)A", layer: "股票层", upPct: 2, downPct: 2, enabled: true, source: "notion" },
-    { code: "021457", name: "易方达港股通红利低波ETF联接A", layer: "股票层", upPct: 1.5, downPct: 1.5, enabled: true, source: "notion" }
+    { code: "008163", name: "南方标普红利低波50ETF联接A", layer: "股票层", upPct: 1.5, downPct: 1.5, enabled: true, source: "notion" },
+    { code: "016452", name: "南方纳斯达克100指数A", layer: "股票层", upPct: 2.0, downPct: 2.0, enabled: true, source: "notion" },
+    { code: "022525", name: "天弘纳斯达克100指数发起(QDII)D", layer: "股票层", upPct: 2.0, downPct: 2.0, enabled: true, source: "notion" },
+    { code: "021457", name: "易方达恒生港股通红利低波动ETF联接A", layer: "股票层", upPct: 1.5, downPct: 1.5, enabled: true, source: "notion" }
   ];
 
   var CONFIG_KEY = "fundAlert.config.v2";
@@ -587,10 +589,9 @@
     var existingMap = {};
     var customFunds = [];
     (config.funds || []).forEach(function (f) {
-      if (f.source === "custom" || !notionMap[f.code]) {
-        f.source = "custom";
+      if (f.source === "custom" && !notionMap[f.code]) {
         customFunds.push(f);
-      } else {
+      } else if (notionMap[f.code]) {
         existingMap[f.code] = f;
       }
     });
@@ -691,7 +692,20 @@
     return "已收盘 · " + now.clock;
   }
 
-  /* ── 数据 ─────────────────────────────────────── */
+  /* ── 场内目标 ETF / 美股隔夜指数映射（腾讯行情免 Referer 实时直连） ── */
+  var TARGET_ETF_MAP = {
+    "022459": { ticker: "sz159361", ratio: 0.95, source: "ETF实时" },
+    "008163": { ticker: "sh515450", ratio: 0.95, source: "ETF实时" },
+    "021457": { ticker: "sz159545", ratio: 0.95, source: "ETF实时" },
+    "025491": { ticker: "sh562420", ratio: 0.95, source: "ETF实时" },
+    "004597": { ticker: "sh512700", ratio: 0.95, source: "ETF实时" },
+    "002611": { ticker: "sh518800", ratio: 0.95, source: "ETF实时" },
+    "016452": { ticker: "s_usNDX", ratio: 0.95, source: "纳指隔夜" },
+    "022525": { ticker: "s_usNDX", ratio: 0.95, source: "纳指隔夜" },
+    "160213": { ticker: "s_usNDX", ratio: 0.95, source: "纳指隔夜" }
+  };
+  var WORKER_QUOTES_URL = "https://fund.guoyingwei.top/quotes";
+
   /* ── 异步从 data/quotes.json 读取云端定时巡检最新快照 ── */
   function loadCloudQuotes() {
     return fetch("data/quotes.json?t=" + Date.now())
@@ -707,65 +721,88 @@
       });
   }
 
-  /* ── 天天基金官方公开 JSONP 实时估值（跨域无 Referer 限制） ── */
-  function fetchFundGzQuotes(codes) {
+  /* ── 腾讯场内目标 ETF / 纳指 100 实时行情（免 Referer，不触发 403） ── */
+  function fetchTargetEtfQuotes(codes) {
     return new Promise(function (resolve) {
-      var valid = codes.filter(function (c) { return /^\d{6}$/.test(c); });
-      if (!valid.length) return resolve({});
-      var results = {};
-      var pending = valid.length;
-
-      window.jsonpgz = function (data) {
-        if (data && data.fundcode) {
-          var estNav = Number(data.gsz);
-          var estRate = Number(data.gszzl);
-          var nav = Number(data.dwjz);
-          var chunks = String(data.gztime || "").split(" ");
-          results[data.fundcode] = {
-            code: data.fundcode,
-            name: data.name || "",
-            estNav: isFinite(estNav) && estNav > 0 ? estNav : null,
-            estChangeRate: isFinite(estRate) ? estRate : null,
-            quoteTime: data.gztime || "",
-            quoteDate: chunks[0] || "",
-            quoteClock: chunks[1] || "",
-            nav: isFinite(nav) && nav > 0 ? nav : null,
-            navDate: data.jzrq || ""
-          };
-        }
-      };
-
+      var mappedCodes = codes.filter(function (c) { return Boolean(TARGET_ETF_MAP[c]); });
+      if (!mappedCodes.length) return resolve({});
+      var tickerSet = {};
+      mappedCodes.forEach(function (c) { tickerSet[TARGET_ETF_MAP[c].ticker] = true; });
+      var tickers = Object.keys(tickerSet);
+      var script = document.createElement("script");
+      script.src = "https://qt.gtimg.cn/q=" + tickers.join(",") + "&_t=" + Date.now();
       var timer = setTimeout(function () {
-        done();
-      }, 4000);
-
-      function checkDone() {
-        pending--;
-        if (pending <= 0) done();
-      }
-
-      function done() {
+        cleanup();
+        resolve({});
+      }, 4500);
+      function cleanup() {
         clearTimeout(timer);
-        resolve(results);
+        if (script.parentNode) script.parentNode.removeChild(script);
       }
-
-      valid.forEach(function (code) {
-        var script = document.createElement("script");
-        script.src = "https://fundgz.1234567.com.cn/js/" + code + ".js?rt=" + Date.now();
-        script.onload = function () {
-          if (script.parentNode) script.parentNode.removeChild(script);
-          checkDone();
-        };
-        script.onerror = function () {
-          if (script.parentNode) script.parentNode.removeChild(script);
-          checkDone();
-        };
-        document.head.appendChild(script);
-      });
+      script.onload = function () {
+        var result = {};
+        mappedCodes.forEach(function (code) {
+          var meta = TARGET_ETF_MAP[code];
+          var raw = window["v_" + meta.ticker];
+          if (raw && typeof raw === "string") {
+            var parts = raw.split("~");
+            if (meta.ticker.indexOf("s_us") === 0 && parts.length > 5) {
+              var idxPct = Number(parts[5]);
+              if (isFinite(idxPct)) {
+                result[code] = {
+                  code: code,
+                  name: "",
+                  estNav: null,
+                  estChangeRate: Math.round(idxPct * meta.ratio * 100) / 100,
+                  quoteTime: "隔夜美股收盘",
+                  quoteDate: "",
+                  quoteClock: "隔夜收盘",
+                  quoteSource: meta.source,
+                  isDomesticLive: false
+                };
+              }
+            } else if ((meta.ticker.indexOf("sh") === 0 || meta.ticker.indexOf("sz") === 0) && parts.length > 32) {
+              var etfPct = Number(parts[32]);
+              var ts = String(parts[30] || "").trim();
+              var qDate = "";
+              var qClock = "";
+              var qTime = "";
+              if (/^\d{14}/.test(ts)) {
+                qDate = ts.slice(0, 4) + "-" + ts.slice(4, 6) + "-" + ts.slice(6, 8);
+                qClock = ts.slice(8, 10) + ":" + ts.slice(10, 12) + ":" + ts.slice(12, 14);
+                qTime = qDate + " " + qClock;
+              }
+              if (isFinite(etfPct)) {
+                result[code] = {
+                  code: code,
+                  name: "",
+                  estNav: null,
+                  estChangeRate: Math.round(etfPct * meta.ratio * 100) / 100,
+                  quoteTime: qTime,
+                  quoteDate: qDate,
+                  quoteClock: qClock,
+                  quoteSource: meta.source,
+                  isDomesticLive: true
+                };
+              }
+            }
+          }
+        });
+        tickers.forEach(function (t) {
+          try { delete window["v_" + t]; } catch (e) {}
+        });
+        cleanup();
+        resolve(result);
+      };
+      script.onerror = function () {
+        cleanup();
+        resolve({});
+      };
+      document.head.appendChild(script);
     });
   }
 
-  /* ── 腾讯开放证券行情接口（跨域无 Referer 限制） ── */
+  /* ── 腾讯基金官方净值接口 (v_jj)：仅取昨收确认净值，绝不冒充盘中估值 ── */
   function fetchTencentQuotes(codes) {
     return new Promise(function (resolve) {
       var valid = codes.filter(function (c) { return /^\d{6}$/.test(c); });
@@ -775,7 +812,7 @@
       var timer = setTimeout(function () {
         cleanup();
         resolve({});
-      }, 4000);
+      }, 4500);
       function cleanup() {
         clearTimeout(timer);
         if (script.parentNode) script.parentNode.removeChild(script);
@@ -786,21 +823,22 @@
           var raw = window["v_jj" + code];
           if (raw && typeof raw === "string") {
             var parts = raw.split("~");
-            if (parts.length >= 8) {
-              var estNav = Number(parts[3]);
-              var nav = Number(parts[4]);
-              var estRate = Number(parts[7]);
-              var quoteTime = parts[8] || "";
-              var chunks = quoteTime.split(" ");
+            if (parts.length >= 9) {
+              // 格式: code~name~0.0000~0.0000~~dwjz~ljjz~navChgPct~navDate~
+              var nav = Number(parts[5]);
+              var navChangeRate = parts[7] === "" || parts[7] == null ? null : Number(parts[7]);
+              var navDate = String(parts[8] || "").trim();
               result[code] = {
                 code: code,
                 name: parts[1] || "",
-                estNav: isFinite(estNav) && estNav > 0 ? estNav : null,
-                estChangeRate: isFinite(estRate) ? estRate : null,
-                quoteTime: quoteTime,
-                quoteDate: chunks[0] || "",
-                quoteClock: chunks[1] || "",
-                nav: isFinite(nav) && nav > 0 ? nav : null
+                estNav: null,
+                estChangeRate: null,
+                quoteTime: "",
+                quoteDate: "",
+                quoteClock: "",
+                nav: isFinite(nav) && nav > 0 ? nav : null,
+                navChangeRate: navChangeRate != null && isFinite(navChangeRate) ? navChangeRate : null,
+                navDate: navDate
               };
             }
           }
@@ -817,217 +855,170 @@
     });
   }
 
-  function fetchSinaQuotes(codes) {
-    return new Promise(function (resolve) {
-      var valid = codes.filter(function (c) { return /^\d{6}$/.test(c); });
-      if (!valid.length) return resolve({});
-      var script = document.createElement("script");
-      script.src = "https://hq.sinajs.cn/list=" + valid.map(function (c) { return "fu_" + c; }).join(",");
-      script.referrerPolicy = "no-referrer";
-      var timer = setTimeout(function () {
-        cleanup();
-        resolve({});
-      }, 5000);
-      function cleanup() {
-        clearTimeout(timer);
-        if (script.parentNode) script.parentNode.removeChild(script);
-      }
-      script.onload = function () {
+  /* ── Cloudflare Worker 新浪估值只读代理（解决主动混合基金 Referer 403） ── */
+  function fetchWorkerSinaQuotes(codes) {
+    var valid = codes.filter(function (c) { return /^\d{6}$/.test(c); });
+    if (!valid.length) return Promise.resolve({});
+    return fetch(WORKER_QUOTES_URL + "?codes=" + encodeURIComponent(valid.join(",")))
+      .then(function (res) {
+        if (!res.ok) return {};
+        return res.json();
+      })
+      .then(function (data) {
+        var rawMap = (data && data.quotes) ? data.quotes : {};
         var result = {};
-        valid.forEach(function (code) {
-          var raw = window["hq_str_fu_" + code];
-          if (raw && typeof raw === "string") {
-            var parts = raw.split(",");
-            if (parts.length >= 8) {
-              var estNav = Number(parts[2]);
-              var nav = Number(parts[3]);
-              var estRate = Number(parts[6]);
-              var quoteDate = parts[7] ? parts[7].trim() : "";
-              var quoteClock = parts[1] ? parts[1].trim() : "";
-              var quoteTime = quoteDate && quoteClock ? (quoteDate + " " + quoteClock) : (quoteDate || quoteClock);
-              result[code] = {
-                code: code,
-                name: parts[0] ? parts[0].trim() : "",
-                estNav: isFinite(estNav) && estNav > 0 ? estNav : null,
-                estChangeRate: isFinite(estRate) ? estRate : null,
-                quoteTime: quoteTime,
-                quoteDate: quoteDate,
-                quoteClock: quoteClock,
-                nav: isFinite(nav) && nav > 0 ? nav : null
-              };
-            }
-          }
-          try { delete window["hq_str_fu_" + code]; } catch (e) {}
+        Object.keys(rawMap).forEach(function (code) {
+          var q = rawMap[code];
+          if (!q) return;
+          var gz = String(q.gztime || "").trim();
+          var chunks = gz.split(" ");
+          var estRate = q.est_rate != null ? Number(q.est_rate) : null;
+          var estNav = q.est_nav != null ? Number(q.est_nav) : null;
+          var nav = q.nav != null ? Number(q.nav) : null;
+          result[code] = {
+            code: code,
+            name: q.name || "",
+            estNav: isFinite(estNav) && estNav > 0 ? estNav : null,
+            estChangeRate: estRate != null && isFinite(estRate) ? estRate : null,
+            quoteTime: gz,
+            quoteDate: chunks[0] || "",
+            quoteClock: chunks[1] || "",
+            nav: isFinite(nav) && nav > 0 ? nav : null,
+            navDate: q.nav_date || "",
+            quoteSource: "重仓估算"
+          };
         });
-        cleanup();
-        resolve(result);
-      };
-      script.onerror = function () {
-        cleanup();
-        resolve({});
-      };
-      document.head.appendChild(script);
-    });
+        return result;
+      })
+      .catch(function () {
+        return {};
+      });
   }
 
   function fetchQuotes(codes) {
     var valid = codes.filter(function (code) { return /^\d{6}$/.test(code); });
     if (!valid.length) return Promise.resolve([]);
+    var todayStr = shanghaiNow().date;
 
+    var unmapped = valid.filter(function (code) { return !TARGET_ETF_MAP[code]; });
     var cloudPromise = loadCloudQuotes();
-    var fundGzPromise = fetchFundGzQuotes(valid);
-    var tencentPromise = fetchTencentQuotes(valid);
-    var sinaPromise = fetchSinaQuotes(valid);
+    var tencentNavPromise = fetchTencentQuotes(valid);
+    var targetEtfPromise = fetchTargetEtfQuotes(valid);
+    var workerSinaPromise = fetchWorkerSinaQuotes(unmapped);
 
-    var params = new URLSearchParams({
-      Fcodes: valid.join(","), pageIndex: "1", pageSize: String(valid.length),
-      Sort: "", SortColumn: "", IsShowSE: "false", P: "F",
-      deviceid: "fund-alert-pages", plat: "Iphone", product: "EFund", version: "6.2.8"
-    });
-    var eastmoneyPromise = fetch("https://fundmobapi.eastmoney.com/FundMNewApi/FundMNFInfo?" + params.toString())
-      .then(function (res) {
-        if (!res.ok) throw new Error("估值接口 HTTP " + res.status);
-        return res.json();
-      })
-      .then(function (data) {
-        if (!data || data.Success === false || !Array.isArray(data.Datas)) return [];
-        return data.Datas.map(function (item) {
-          var rawTime = String(item.GZTIME || "");
-          var chunks = rawTime.split(" ");
-          var est = item.GSZZL === "" || item.GSZZL == null ? null : Number(item.GSZZL);
-          return {
-            code: String(item.FCODE || ""),
-            name: String(item.SHORTNAME || ""),
-            estNav: item.GSZ === "" || item.GSZ == null ? null : Number(item.GSZ),
-            estChangeRate: est != null && isFinite(est) ? est : null,
-            quoteDate: chunks[0] || "",
-            quoteClock: chunks[1] || "",
-            quoteTime: rawTime,
-            nav: item.NAV === "" || item.NAV == null ? null : Number(item.NAV),
-            navChangeRate: item.NAVCHGRT === "" || item.NAVCHGRT == null ? null : Number(item.NAVCHGRT),
-            navDate: String(item.PDATE || "")
-          };
-        });
-      })
-      .catch(function () {
-        return [];
-      });
-
-    return Promise.all([cloudPromise, eastmoneyPromise, fundGzPromise, tencentPromise, sinaPromise]).then(function (results) {
+    return Promise.all([cloudPromise, tencentNavPromise, targetEtfPromise, workerSinaPromise]).then(function (results) {
       var cloudQuotes = results[0] || {};
-      var eastmoneyList = results[1] || [];
-      var fundGzMap = results[2] || {};
-      var tencentMap = results[3] || {};
-      var sinaMap = results[4] || {};
+      var tencentNavMap = results[1] || {};
+      var targetEtfMap = results[2] || {};
+      var workerSinaMap = results[3] || {};
       var mergedMap = {};
 
-      // 1. 先用云端巡检验证过的实时快照作为稳固底座
+      // 1. 先写入腾讯确认净值底座（仅昨收净值，避免旧估值污染）
+      valid.forEach(function (code) {
+        var nQ = tencentNavMap[code];
+        if (nQ) {
+          mergedMap[code] = {
+            code: code,
+            name: nQ.name || "",
+            estNav: null,
+            estChangeRate: null,
+            quoteTime: "",
+            quoteDate: "",
+            quoteClock: "",
+            nav: nQ.nav,
+            navChangeRate: nQ.navChangeRate,
+            navDate: nQ.navDate || "",
+            quoteSource: ""
+          };
+        }
+      });
+
+      // 2. 叠加云端巡检快照（仅当 gztime 属于今日时才视为盘中估算）
       valid.forEach(function (code) {
         var cQ = cloudQuotes[code];
-        if (cQ) {
-          var gz = cQ.gztime || "";
-          var chunks = gz.split(" ");
+        if (!cQ) return;
+        var gz = String(cQ.gztime || "").trim();
+        var isToday = gz.indexOf(todayStr) === 0;
+        var chunks = gz.split(" ");
+        if (!mergedMap[code]) {
           mergedMap[code] = {
             code: code,
             name: cQ.name || "",
-            estNav: cQ.est_nav != null ? Number(cQ.est_nav) : null,
-            estChangeRate: cQ.est_rate != null ? Number(cQ.est_rate) : null,
-            quoteTime: gz,
-            quoteDate: chunks[0] || "",
-            quoteClock: chunks[1] || "",
+            estNav: isToday && cQ.est_nav != null ? Number(cQ.est_nav) : null,
+            estChangeRate: isToday && cQ.est_rate != null ? Number(cQ.est_rate) : null,
+            quoteTime: isToday ? gz : "",
+            quoteDate: isToday ? (chunks[0] || "") : "",
+            quoteClock: isToday ? (chunks[1] || "") : "",
             nav: cQ.nav != null ? Number(cQ.nav) : null,
             navChangeRate: null,
-            navDate: cQ.nav_date || ""
+            navDate: cQ.nav_date || "",
+            quoteSource: isToday ? (cQ.quote_source || "云端快照") : ""
+          };
+        } else {
+          var curr = mergedMap[code];
+          if (!curr.name && cQ.name) curr.name = cQ.name;
+          if (!curr.nav && cQ.nav != null) curr.nav = Number(cQ.nav);
+          if (!curr.navDate && cQ.nav_date) curr.navDate = cQ.nav_date;
+          if (isToday && cQ.est_rate != null) {
+            curr.estChangeRate = Number(cQ.est_rate);
+            if (cQ.est_nav != null) curr.estNav = Number(cQ.est_nav);
+            curr.quoteTime = gz;
+            curr.quoteDate = chunks[0] || "";
+            curr.quoteClock = chunks[1] || "";
+            curr.quoteSource = cQ.quote_source || "云端快照";
+          }
+        }
+      });
+
+      // 3. 最高优先级：场内目标 ETF 实时价 / 隔夜纳指 100（仅国内 ETF 校验今日日期或取最新交易日）
+      valid.forEach(function (code) {
+        var eQ = targetEtfMap[code];
+        if (!eQ || eQ.estChangeRate == null) return;
+        if (eQ.isDomesticLive && eQ.quoteDate && eQ.quoteDate !== todayStr) return;
+        if (!mergedMap[code]) {
+          mergedMap[code] = {
+            code: code,
+            name: "",
+            estNav: null,
+            estChangeRate: null,
+            quoteTime: "",
+            quoteDate: "",
+            quoteClock: "",
+            nav: null,
+            navChangeRate: null,
+            navDate: "",
+            quoteSource: ""
           };
         }
+        var curr = mergedMap[code];
+        curr.estChangeRate = eQ.estChangeRate;
+        curr.estNav = (curr.nav && curr.nav > 0)
+          ? Math.round(curr.nav * (1 + eQ.estChangeRate / 100) * 10000) / 10000
+          : null;
+        curr.quoteTime = eQ.quoteTime;
+        curr.quoteDate = eQ.quoteDate;
+        curr.quoteClock = eQ.quoteClock;
+        curr.quoteSource = eQ.quoteSource;
       });
 
-      // 2. 补充东财官方移动端收盘净值与可用估值
-      eastmoneyList.forEach(function (q) {
-        if (!mergedMap[q.code]) {
-          mergedMap[q.code] = q;
-        } else {
-          var curr = mergedMap[q.code];
-          if (q.nav != null) curr.nav = q.nav;
-          if (q.navDate) curr.navDate = q.navDate;
-          if (q.navChangeRate != null) curr.navChangeRate = q.navChangeRate;
-          if (q.estChangeRate != null) {
-            curr.estChangeRate = q.estChangeRate;
-            curr.estNav = q.estNav;
-            curr.quoteTime = q.quoteTime;
-            curr.quoteDate = q.quoteDate;
-            curr.quoteClock = q.quoteClock;
-          }
-          if (!curr.name && q.name) curr.name = q.name;
-        }
-      });
-
-      // 3. 补充天天基金公开 JSONP 实时估值 (fundgz)
+      // 4. 主动混合基金 / 未映射基金：Cloudflare Worker 代理的新浪实时估算（严格校验今日日期）
       valid.forEach(function (code) {
-        var gzQ = fundGzMap[code];
-        if (gzQ && gzQ.estChangeRate != null) {
-          if (!mergedMap[code]) {
-            mergedMap[code] = gzQ;
-          } else {
-            var curr = mergedMap[code];
-            curr.estChangeRate = gzQ.estChangeRate;
-            if (gzQ.estNav != null) curr.estNav = gzQ.estNav;
-            if (gzQ.quoteTime) {
-              curr.quoteTime = gzQ.quoteTime;
-              curr.quoteDate = gzQ.quoteDate;
-              curr.quoteClock = gzQ.quoteClock;
-            }
-            if (!curr.nav && gzQ.nav) curr.nav = gzQ.nav;
-            if (!curr.navDate && gzQ.navDate) curr.navDate = gzQ.navDate;
-            if (!curr.name && gzQ.name) curr.name = gzQ.name;
-          }
+        var sQ = workerSinaMap[code];
+        if (!sQ || sQ.estChangeRate == null) return;
+        if (!sQ.quoteDate || sQ.quoteDate !== todayStr) return;
+        if (!mergedMap[code]) {
+          mergedMap[code] = sQ;
+          return;
         }
-      });
-
-      // 4. 补充腾讯证券行情 (qt.gtimg)
-      valid.forEach(function (code) {
-        var tQ = tencentMap[code];
-        if (tQ && tQ.estChangeRate != null) {
-          if (!mergedMap[code]) {
-            mergedMap[code] = tQ;
-          } else {
-            var curr = mergedMap[code];
-            if (curr.estChangeRate == null) {
-              curr.estChangeRate = tQ.estChangeRate;
-              if (tQ.estNav != null) curr.estNav = tQ.estNav;
-              if (tQ.quoteTime) {
-                curr.quoteTime = tQ.quoteTime;
-                curr.quoteDate = tQ.quoteDate;
-                curr.quoteClock = tQ.quoteClock;
-              }
-            }
-            if (!curr.nav && tQ.nav) curr.nav = tQ.nav;
-            if (!curr.name && tQ.name) curr.name = tQ.name;
-          }
-        }
-      });
-
-      // 5. 补充新浪接口 (sina fu_)
-      valid.forEach(function (code) {
-        var sQ = sinaMap[code];
-        if (sQ && sQ.estChangeRate != null) {
-          if (!mergedMap[code]) {
-            mergedMap[code] = sQ;
-          } else {
-            var curr = mergedMap[code];
-            if (curr.estChangeRate == null) {
-              curr.estChangeRate = sQ.estChangeRate;
-              if (sQ.estNav != null) curr.estNav = sQ.estNav;
-              if (sQ.quoteTime) {
-                curr.quoteTime = sQ.quoteTime;
-                curr.quoteDate = sQ.quoteDate;
-                curr.quoteClock = sQ.quoteClock;
-              }
-            }
-            if (!curr.nav && sQ.nav) curr.nav = sQ.nav;
-            if (!curr.name && sQ.name) curr.name = sQ.name;
-          }
-        }
+        var curr = mergedMap[code];
+        curr.estChangeRate = sQ.estChangeRate;
+        if (sQ.estNav != null) curr.estNav = sQ.estNav;
+        curr.quoteTime = sQ.quoteTime;
+        curr.quoteDate = sQ.quoteDate;
+        curr.quoteClock = sQ.quoteClock;
+        curr.quoteSource = sQ.quoteSource || "重仓估算";
+        if (!curr.nav && sQ.nav) curr.nav = sQ.nav;
+        if (!curr.name && sQ.name) curr.name = sQ.name;
       });
 
       return valid.map(function (c) { return mergedMap[c]; }).filter(Boolean);
@@ -1152,8 +1143,13 @@
       var rateNote = document.createElement("div");
       rateNote.className = "rate-note";
       if (quote) {
+        var srcLabel = quote.quoteSource || "估值";
         if (isEst && quote.estNav != null) {
-          rateNote.textContent = "估值 " + fmtNum(quote.estNav);
+          rateNote.textContent = srcLabel + " " + fmtNum(quote.estNav);
+        } else if (isEst && quote.quoteSource === "纳指隔夜") {
+          rateNote.textContent = "纳指隔夜×95%";
+        } else if (isEst) {
+          rateNote.textContent = srcLabel + (quote.quoteClock ? " · " + quote.quoteClock.slice(0, 5) : "");
         } else if (quote.nav != null) {
           rateNote.textContent = "净值 " + fmtNum(quote.nav) + " (" + (quote.navDate ? quote.navDate.slice(5) : "收盘") + ")";
         } else {
@@ -1363,10 +1359,10 @@
     var inside = inTradingSession(now);
     if (inside) {
       setStatus("running", "云端监控中 · 交易时段");
-      el.statusPill.setAttribute("title", "GitHub Actions 正在云端每 15 分钟自动巡检，超阈值推送 Bark，无需保持网页打开。");
+      el.statusPill.setAttribute("title", "VPS 准点触发 GitHub Actions 每 15 分钟自动巡检，超阈值推送 Bark，无需保持网页打开。");
     } else {
       setStatus("open", "云端已就绪 · 休市中");
-      el.statusPill.setAttribute("title", "当前处于休市时段。每个交易日 09:30-15:00 GitHub Actions 将在云端自动巡检并推送 Bark。");
+      el.statusPill.setAttribute("title", "当前处于休市时段。每个交易日 09:35-15:02 将由 VPS 准点触发 GitHub Actions 巡检并推送 Bark。");
     }
   }
 

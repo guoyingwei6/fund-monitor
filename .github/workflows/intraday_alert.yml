@@ -2,9 +2,10 @@ name: 基金盘中异动监控与提醒
 
 on:
   schedule:
-    # A 股交易时段自动巡检（工作日 09:30-11:30, 13:00-15:00 CST）
-    # 对应 UTC 时间 01:15-03:30 与 05:00-07:15，每 15 分钟触发一次
-    - cron: "*/15 1-3,5-7 * * 1-5"
+    # 兜底巡检（主触发已切至 VPS racknerd-b9df58f 准点调用 workflow_dispatch）
+    # 对应北京时间 10:07 与 14:27（避开整点/半点拥堵）
+    - cron: "7 2 * * 1-5"
+    - cron: "27 6 * * 1-5"
   workflow_dispatch:
     inputs:
       test_notification:
@@ -56,6 +57,7 @@ jobs:
           BARK_URL: ${{ secrets.BARK_URL }}
           STOCK_ALERT_THRESHOLD: "1.5"
           BOND_ALERT_THRESHOLD: "0.5"
+          QDII_ALERT_THRESHOLD: "2.0"
           TEST_NOTIFICATION: ${{ inputs.test_notification || 'false' }}
           FORCE_CHECK: ${{ inputs.force_check || 'false' }}
         run: python fund_intraday_alert.py

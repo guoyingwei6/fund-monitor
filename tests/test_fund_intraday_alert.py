@@ -9,11 +9,14 @@ from fund_intraday_alert import (
     CST,
     is_trading_hours,
     is_cn_trade_day,
+    is_us_qdii_fund,
+    get_notion_funds,
     send_bark_alert,
     load_state,
     save_state,
     export_quotes_snapshot,
     fetch_sina_quotes,
+    fetch_target_etf_quotes,
     fetch_realtime_quotes,
 )
 
@@ -192,6 +195,133 @@ class FundIntradayAlertTest(unittest.TestCase):
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+
+    def test_is_us_qdii_fund_excludes_ashare_sp_dividend(self) -> None:
+        self.assertFalse(is_us_qdii_fund("南方标普红利低波50ETF联接A", "008163"))
+        self.assertTrue(is_us_qdii_fund("天弘纳斯达克100指数发起(QDII)D", "022525"))
+        self.assertTrue(is_us_qdii_fund("南方纳斯达克100指数A", "016452"))
+        self.assertTrue(is_us_qdii_fund("国泰纳斯达克100指数(QDII)", "160213"))
+        self.assertTrue(is_us_qdii_fund("博时标普500ETF联接A", "050025"))
+
+    def test_is_trading_hours_post_close_grace_window(self) -> None:
+        dt_grace = datetime(2026, 12, 24, 15, 30, tzinfo=CST)
+        is_trading, reason = is_trading_hours(dt_grace)
+        self.assertTrue(is_trading)
+        self.assertEqual(reason, "收盘复盘兜底时段")
+
+        dt_after = datetime(2026, 12, 24, 16, 31, tzinfo=CST)
+        is_trading_after, _ = is_trading_hours(dt_after)
+        self.assertFalse(is_trading_after)
+
+    @patch("fund_intraday_alert.requests.get")
+    def test_fetch_target_etf_quotes_domestic_and_ndx(self, mock_get: MagicMock) -> None:
+        etf_fields = ["0"] * 35
+        etf_fields[1] = "A500ETF易方达"
+        etf_fields[30] = "20261224131033"
+        etf_fields[32] = "-0.29"
+        ndx_fields = ["200", "纳斯达克100", ".NDX", "27865.04", "336.78", "1.22", "1", "2"]
+        mock_resp = MagicMock()
+        mock_resp.text = (
+            f'v_sz159361="{"~".join(etf_fields)}";\n'
+            f'v_s_usNDX="{"~".join(ndx_fields)}";\n'
+        )
+        mock_get.return_value = mock_resp
+
+        base = {
+            "022459": {"name": "易方达中证A500ETF联接A", "nav": 1.0632, "nav_date": "2026-12-23"},
+            "022525": {"name": "天弘纳斯达克100指数发起(QDII)D", "nav": 1.2500, "nav_date": "2026-12-22"},
+        }
+        quotes = fetch_target_etf_quotes(["022459", "022525"], base)
+        self.assertEqual(quotes["022459"]["est_rate"], -0.28)
+        self.assertEqual(quotes["022459"]["gztime"], "2026-12-24 13:10:33")
+        self.assertEqual(quotes["022459"]["est_nav"], 1.0602)
+        self.assertTrue(quotes["022459"]["is_domestic_live"])
+
+        self.assertEqual(quotes["022525"]["est_rate"], 1.16)
+        self.assertEqual(quotes["022525"]["gztime"], "隔夜美股收盘")
+        self.assertEqual(quotes["022525"]["underlying"], "s_usNDX")
+        self.assertFalse(quotes["022525"]["is_domestic_live"])
+
+    @patch("fund_intraday_alert.requests.post")
+    def test_get_notion_funds_skips_cleared_satellite_keeps_active_targets(
+        self, mock_post: MagicMock
+    ) -> None:
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "results": [
+                {
+                    "properties": {
+                        "基金代码": {"rich_text": [{"plain_text": "002611"}]},
+                        "基金名称": {"title": [{"plain_text": "博时黄金ETF联接C"}]},
+                        "资产层": {"select": {"name": "股票层"}},
+                        "功能定位": {"select": {"name": "卫星清退"}},
+                        "持有份额": {"number": 0},
+                        "目标占比": {"rich_text": [{"plain_text": "0%"}]},
+                    }
+                },
+                {
+                    "properties": {
+                        "基金代码": {"rich_text": [{"plain_text": "008163"}]},
+                        "基金名称": {"title": [{"plain_text": "南方标普红利低波50ETF联接A"}]},
+                        "资产层": {"select": {"name": "股票层"}},
+                        "功能定位": {"select": {"name": "A股红利"}},
+                        "持有份额": {"number": 0},
+                        "目标占比": {"rich_text": [{"plain_text": "15%"}]},
+                    }
+                },
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        with patch("fund_intraday_alert.NOTION_TOKEN", "test-token"):
+            funds = get_notion_funds()
+        codes = [f["fund_code"] for f in funds]
+        self.assertNotIn("002611", codes)
+        self.assertIn("008163", codes)
+        self.assertEqual(funds[0]["target_ratio"], 0.15)
+
+    @patch("fund_intraday_alert.fetch_sina_quotes")
+    @patch("fund_intraday_alert.fetch_target_etf_quotes")
+    @patch("fund_intraday_alert.fetch_eastmoney_quotes")
+    def test_fetch_realtime_quotes_target_etf_priority_over_sina(
+        self, mock_em: MagicMock, mock_etf: MagicMock, mock_sina: MagicMock
+    ) -> None:
+        mock_em.return_value = {
+            "022459": {"code": "022459", "name": "A500", "est_nav": None, "est_rate": None, "gztime": "", "nav": 1.06, "nav_date": "2026-12-23"},
+            "018463": {"code": "018463", "name": "德邦", "est_nav": None, "est_rate": None, "gztime": "", "nav": 0.78, "nav_date": "2026-12-23"},
+        }
+        mock_etf.return_value = {
+            "022459": {
+                "code": "022459",
+                "name": "A500ETF易方达",
+                "est_nav": 1.057,
+                "est_rate": -0.28,
+                "gztime": "2026-12-24 13:10:33",
+                "nav": 1.06,
+                "nav_date": "2026-12-23",
+                "quote_source": "场内目标ETF实时现价×95%(A500ETF易方达)",
+                "underlying": "sz159361",
+                "is_domestic_live": True,
+            }
+        }
+        mock_sina.return_value = {
+            "018463": {
+                "code": "018463",
+                "name": "德邦稳盈增长灵活配置混合C",
+                "est_nav": 0.81,
+                "est_rate": 3.5,
+                "gztime": "2026-12-24 13:10:00",
+                "nav": 0.78,
+                "nav_date": "2026-12-24",
+            }
+        }
+
+        quotes = fetch_realtime_quotes(["022459", "018463"], use_target_etf=True)
+        mock_sina.assert_called_once_with(["018463"])
+        self.assertEqual(quotes["022459"]["est_rate"], -0.28)
+        self.assertEqual(quotes["022459"]["underlying"], "sz159361")
+        self.assertEqual(quotes["018463"]["est_rate"], 3.5)
+        self.assertIn("前十重仓股估算", quotes["018463"]["quote_source"])
 
 
 if __name__ == "__main__":

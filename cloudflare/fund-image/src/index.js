@@ -17,15 +17,153 @@ amount=实际支付的申购总额或卖出实际到账净额，fee=明确展示
 订单号只用于交易去重。快照的fee/order_no填null。不提取姓名、卡号、广告或其他个人信息。
 所有金额和份额用非负十进制字符串；不输出置信度或Markdown。`;
 
-function reply(body, status = 200) {
-  return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Max-Age": "86400",
+};
+
+function reply(body, status = 200, extraHeaders = {}) {
+  return Response.json(body, {
+    status,
+    headers: { "Cache-Control": "no-store", ...extraHeaders },
+  });
+}
+
+function toBoolFlag(value) {
+  if (value === true || value === "true" || value === 1 || value === "1") {
+    return "true";
+  }
+  return "false";
+}
+
+function parseSinaQuotesText(text) {
+  const quotes = {};
+  const pattern = /var hq_str_fu_(\d{6})="([^"]*)";/g;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    const code = match[1];
+    const raw = match[2].trim();
+    if (!raw) continue;
+    const parts = raw.split(",");
+    if (parts.length < 8) continue;
+    const estNav = parts[2] ? Number(parts[2]) : null;
+    const nav = parts[3] ? Number(parts[3]) : null;
+    const estRate = parts[6] ? Number(parts[6]) : null;
+    const dateStr = (parts[7] || "").trim();
+    const timeStr = (parts[1] || "").trim();
+    const gztime = [dateStr, timeStr].filter(Boolean).join(" ");
+    quotes[code] = {
+      code,
+      name: (parts[0] || "").trim(),
+      est_nav: Number.isFinite(estNav) && estNav > 0 ? estNav : null,
+      est_rate: Number.isFinite(estRate) ? estRate : null,
+      gztime,
+      nav: Number.isFinite(nav) && nav > 0 ? nav : null,
+      nav_date: dateStr,
+    };
+  }
+  return quotes;
 }
 
 export default {
   async fetch(request, env) {
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    // 1. 只读公开新浪盘中估算代理（供 GitHub Pages 看板规避浏览器 Referer 403）
+    if (path === "/quotes") {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: CORS_HEADERS });
+      }
+      if (request.method !== "GET") {
+        return reply({ error: "仅支持 GET /quotes" }, 405, CORS_HEADERS);
+      }
+      const codesParam = (url.searchParams.get("codes") || "").trim();
+      if (!/^\d{6}(,\d{6}){0,29}$/.test(codesParam)) {
+        return reply({ error: "codes 参数需为 1-30 个以逗号分隔的 6 位基金代码" }, 400, CORS_HEADERS);
+      }
+      const listParam = codesParam.split(",").map((c) => `fu_${c}`).join(",");
+      try {
+        const upstream = await fetch(`https://hq.sinajs.cn/list=${listParam}`, {
+          headers: {
+            Referer: "https://finance.sina.com.cn",
+            "User-Agent": "Mozilla/5.0",
+          },
+          cf: { cacheTtl: 15, cacheEverything: true },
+        });
+        if (!upstream.ok) {
+          return reply({ error: `上游行情接口 HTTP ${upstream.status}` }, 502, CORS_HEADERS);
+        }
+        const buf = await upstream.arrayBuffer();
+        const text = new TextDecoder("gb18030").decode(buf);
+        const quotes = parseSinaQuotesText(text);
+        return reply(
+          { updated_at: new Date().toISOString(), source: "sina-proxy", quotes },
+          200,
+          { ...CORS_HEADERS, "Cache-Control": "public, max-age=15" },
+        );
+      } catch {
+        return reply({ error: "上游行情接口请求失败" }, 502, CORS_HEADERS);
+      }
+    }
+
+    // 2. VPS 准点调度入口：转发 workflow_dispatch 至 intraday_alert.yml
+    if (path === "/trigger-intraday") {
+      if (request.method !== "POST") {
+        return reply({ error: "仅支持 POST /trigger-intraday" }, 405);
+      }
+      if (!env.CRON_SECRET) {
+        return reply({ error: "未配置CRON_SECRET" }, 503);
+      }
+      if (request.headers.get("Authorization") !== `Bearer ${env.CRON_SECRET}`) {
+        return reply({ error: "调度口令无效" }, 401);
+      }
+      if (!env.GITHUB_TOKEN || !env.GITHUB_REPOSITORY || !env.GITHUB_REF) {
+        return reply({ error: "GitHub配置不完整" }, 503);
+      }
+      let payload = {};
+      try {
+        const rawText = await request.text();
+        if (rawText.trim()) payload = JSON.parse(rawText);
+      } catch {
+        return reply({ error: "请求体须为有效JSON" }, 400);
+      }
+      const testFlag = toBoolFlag(payload?.test_notification);
+      const forceFlag = toBoolFlag(payload?.force_check);
+      let response;
+      try {
+        response = await fetch(
+          `https://api.github.com/repos/${env.GITHUB_REPOSITORY}/actions/workflows/intraday_alert.yml/dispatches`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+              Accept: "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2026-03-10",
+              "User-Agent": "fund-image-worker",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              ref: env.GITHUB_REF,
+              inputs: {
+                test_notification: testFlag,
+                force_check: forceFlag,
+              },
+            }),
+          },
+        );
+      } catch {
+        return reply({ error: "GitHub请求中断，调度状态未知" }, 502);
+      }
+      if (!response.ok) {
+        return reply({ error: `GitHub返回HTTP ${response.status}，请检查Actions权限及凭据` }, 502);
+      }
+      return reply({ status: "dispatched", workflow: "intraday_alert.yml" }, 202);
+    }
+
     if (request.method !== "POST" || !["/recognize", "/import"].includes(path)) {
-      return reply({ error: "仅支持POST /recognize或/import" }, 404);
+      return reply({ error: "仅支持POST /recognize、/import、/trigger-intraday或GET /quotes" }, 404);
     }
     if (!env.UPLOAD_TOKEN) return reply({ error: "未配置UPLOAD_TOKEN" }, 503);
     if (request.headers.get("Authorization") !== `Bearer ${env.UPLOAD_TOKEN}`) {
@@ -119,7 +257,7 @@ export default {
     if (!response.ok) {
       return reply({ error: `GitHub返回HTTP ${response.status}，请检查Actions及凭据` }, 502);
     }
-    const run = await response.json();
+    const run = response.status === 204 ? {} : await response.json().catch(() => ({}));
     return reply({ status: "submitted", run_url: run.html_url, message: "已提交GitHub，尚不代表校验通过或Notion入库成功" }, 202);
   },
 };
