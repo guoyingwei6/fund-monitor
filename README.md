@@ -32,7 +32,7 @@
    - **截图自动化提取**：截取手机支付宝/微信基金买入、卖出或分红页面，通过 iOS 快捷指令提取文本并触发 Actions 导入。
    - **现金流精准沉淀**：自动解析确认金额、确认份额、净值与手续费，自动去重并更新 Notion 交易流水，为未来精准计算 XIRR 真实年化收益率留存全量数据。
 
-如果需要让 Codex 进一步解释基金理财知识、结合知识库做组合复盘、制定定投或再平衡执行计划，请参考 [Codex Finance Assistant](docs/codex-finance-assistant.md)。
+关于唯一事实来源（Notion「投资理财」）与多端（Grok Bot / Muse / Antigravity）截图入库、选基与公开接口协同规范，见 Notion「投资理财」子页《投资规划章程与多 Agent 协同协议》。
 
 ---
 
@@ -89,6 +89,8 @@
 2. **每日自动监控** — 脚本每天计算各基金实际占比与目标的偏差（「目标差值」= 实际市值 − 目标市值）
 3. **偏离触发提醒** — 某只基金偏离目标超过 **5%** 时，自动标记「建议买入」或「建议卖出」
 4. **手动执行调仓** — 收到提醒后，按「目标差值」的金额买入或卖出对应基金，将比例拉回目标
+
+> 多基金同定位合并考核：当同一 `功能定位`（如 `美股科技`）下存在多只基金（如存量限购基金 + 增量新通道）且 `目标占比` 之和大于 `0%` 时，脚本按合计市值统一考核 `±5%` 偏离；历史待清退基金可填 `目标占比 = 0%`，`功能定位` 设为 `卫星清退`，脚本将其纳管为只出不进。
 
 **为什么要再平衡？**
 
@@ -362,6 +364,27 @@ python record_trade_from_image.py --json-file preview-trade.json --dry-run
 市场温度区会并列展示债券、港股、中证 A500、纳指四类资产的温度信号；PE/PB 行保留为原始估值指标。
 
 > 所有数据均来自公开接口，无需注册或付费。
+
+### 公开行情与选基查询 CLI（`fund_lookup.py`）
+
+无需 API Key，供本地复盘或 Agent（Antigravity / Codex / Grok Bot）直接查询净值、估值、费率、规模、跟踪误差与实时申购限额：
+
+```bash
+# 批量查询基金详情与最新净值（自动回退腾讯免 Referer 行情）
+python fund_lookup.py 016452 019736 096001
+python fund_lookup.py 016452 019736 --json
+
+# 按关键词搜索公募基金
+python fund_lookup.py --search 纳斯达克100 --limit 10
+```
+
+| 用途 | 公开接口 | 备注 |
+|------|----------|------|
+| 极简净值/涨跌 | `https://qt.gtimg.cn/q=jj{code}` | 免 Key、免 Referer，受限沙箱首选 |
+| 批量净值+盘中估值 | `https://fundmobapi.eastmoney.com/FundMNewApi/FundMNFInfo` | JSON，含 `NAV`/`PDATE`/`GSZZL` |
+| 费率/规模/基准 | `https://fundmobapi.eastmoney.com/FundMNewApi/FundMNDetailInformation` | JSON，含管理费、托管费、销售服务费 |
+| 实时限购状态 | `https://fund.eastmoney.com/{code}.html` + `api.fund.eastmoney.com/f10/jjgg?type=5` | 实时限额文案与最新申赎公告 |
+| 搜基代码 | `https://fundsuggest.eastmoney.com/FundSearch/api/FundSearchAPI.ashx?m=1&key=...` | 仅筛选 `CATEGORY=700` 基金 |
 
 ---
 

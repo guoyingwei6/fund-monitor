@@ -354,7 +354,8 @@ def parse_date(text: str, fallback: str | None = None, allow_future: bool = Fals
             if allow_future or parsed <= today:
                 return parsed.isoformat()
 
-    match = re.search(r"(?<!\d)(\d{1,2})[-/.月](\d{1,2})(?!\d)", normalized)
+    md_source = re.sub(r"20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}", "", normalized)
+    match = re.search(r"(?<!\d)(\d{1,2})[-/.月](\d{1,2})(?!\d)", md_source)
     if match:
         year = today.year
         month, day = (int(x) for x in match.groups())
@@ -586,7 +587,15 @@ def number_prop(value: float | None) -> dict[str, Any] | None:
     return {"number": round(value, 6)}
 
 
+def redact_sensitive_ocr(text: str) -> str:
+    """移除银行卡/信用卡括号内尾号，避免写入 Notion OCR原文。"""
+    if not text:
+        return text
+    return re.sub(r"((?:储蓄卡|信用卡|银行卡|银行))[（(]\d{3,6}[)）]", r"\1", text)
+
+
 def build_trade_properties(trade: ParsedTrade, ocr_text: str) -> dict[str, Any]:
+    stored_ocr = ocr_text if ocr_text.lstrip().startswith("{") else redact_sensitive_ocr(ocr_text)
     props: dict[str, Any] = {
         "交易名称": {"title": [{"text": {"content": f"{trade.date} {trade.fund.name} {trade.trade_type}"}}]},
         "日期": {"date": {"start": trade.date}},
@@ -596,7 +605,7 @@ def build_trade_properties(trade: ParsedTrade, ocr_text: str) -> dict[str, Any]:
         "金额": {"number": round(trade.amount, 2)},
         "来源": {"select": {"name": trade.source}},
         "去重键": text_prop(trade.dedupe_key),
-        "OCR原文": text_prop(ocr_text),
+        "OCR原文": text_prop(stored_ocr),
     }
     optional = {
         "份额变动": number_prop(trade.share_delta),

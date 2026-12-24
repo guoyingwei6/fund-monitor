@@ -140,16 +140,19 @@ def get_notion_funds() -> list:
         fund_code = get_text("基金代码").strip()
         fund_name = get_title("基金名称").strip()
         asset_layer = get_select("资产层")
+        role = get_text("功能定位").strip()
         shares = get_number("持有份额")
         target_pct_raw = get_text("目标占比").strip()
 
-        # 解析目标占比，支持 "30%"、"0.3"、"30" 等格式
+        # 解析目标占比，支持 "30%"、"0.3"、"30"、"0%" 等格式
         target_pct = 0.0
+        has_target = False
         if target_pct_raw:
             num = re.sub(r"[%\s]", "", target_pct_raw)
             try:
                 val = float(num)
                 target_pct = val / 100 if val > 1 else val
+                has_target = True
             except ValueError:
                 pass
 
@@ -161,8 +164,10 @@ def get_notion_funds() -> list:
             "fund_code": fund_code,
             "fund_name": fund_name,
             "asset_layer": asset_layer,
+            "role": role,
             "shares": shares,
             "target_pct": target_pct,
+            "has_target": has_target,
         })
 
     return funds
@@ -285,8 +290,12 @@ def update_notion_fund(
     # 今日涨跌幅: Notion percent 格式存储小数（0.0153 显示为 1.53%）
     change_rate_stored = change_rate / 100
 
-    # 目标差值 = 现有资产 - 目标金额（负值=低配，正值=超配）
-    target_deviation = round(current_value - (target_pct * total_value), 2)
+    # 目标差值 = 再平衡偏差金额（负值=低配，正值=超配；多基金同桶时使用桶级分摊后的值）
+    target_deviation = (
+        round(rebalance_amount, 2)
+        if rebalance_amount is not None
+        else round(current_value - (target_pct * total_value), 2)
+    )
 
     # 配置比例: Notion percent 格式存储小数（0.30 显示为 30%）
     allocation_ratio = (current_value / total_value) if total_value > 0 else 0
@@ -313,7 +322,10 @@ def is_cn_trade_day(today: date | None = None) -> bool:
     today = today or datetime.now(CST).date()
     try:
         import akshare as ak
-        df = ak.tool_trade_date_hist_sina()
+        cal_fn = getattr(ak, "calendar_trade_date_hist_sina", None) or getattr(
+            ak, "tool_trade_date_hist_sina"
+        )
+        df = cal_fn()
         if df.empty or "trade_date" not in df.columns:
             print("  [警告] 交易日历为空，继续执行更新")
             return True
@@ -343,7 +355,7 @@ DEFAULT_STRATEGY_DESCRIPTION = "\n".join([
     "🎯 长期投资配置方案：",
     "⏳ 目标持有期：30年",
     "📈 预期年化：6-9%，进取目标10%",
-    "⚖️ 配置比例：债券40%，股票60%",
+    "⚖️ 配置比例：债券20%，股票80%",
     f"🔗 盘中估值看板：{PAGES_URL}",
 ])
 
@@ -394,13 +406,20 @@ def fetch_index_pb(index_name: str) -> float | None:
     return None
 
 
+def _fetch_bond_zh_us_df(start_date: str):
+    import akshare as ak
+    bond_fn = getattr(ak, "bond_zh_us_yield_em", None) or getattr(
+        ak, "bond_zh_us_rate"
+    )
+    return bond_fn(start_date=start_date)
+
+
 def fetch_bond_yield() -> float | None:
     """获取10年期中国国债收益率（%）"""
     try:
-        import akshare as ak
         from datetime import timedelta
         start = (datetime.now(CST).date() - timedelta(days=30)).strftime("%Y%m%d")
-        df = ak.bond_zh_us_rate(start_date=start)
+        df = _fetch_bond_zh_us_df(start)
         if df.empty:
             return None
         df = df.sort_values("日期", ascending=False)
@@ -437,10 +456,9 @@ def signal_from_score(score: int, valid: int) -> str:
 def fetch_bond_yield_signal() -> str:
     """Use 10Y China government bond yield percentile as bond valuation."""
     try:
-        import akshare as ak
         from datetime import timedelta
         start = (datetime.now(CST).date() - timedelta(days=365 * 5)).strftime("%Y%m%d")
-        df = ak.bond_zh_us_rate(start_date=start)
+        df = _fetch_bond_zh_us_df(start)
         if df.empty:
             return "暂无"
         df = df.sort_values("日期")
@@ -490,7 +508,10 @@ def fetch_nasdaq_trend_signal() -> str:
     """NASDAQ 100 temperature from daily price trend when PE is unavailable."""
     try:
         import akshare as ak
-        df = ak.index_us_stock_sina(symbol=".NDX")
+        us_fn = getattr(ak, "index_us_daily_sina", None) or getattr(
+            ak, "index_us_stock_sina"
+        )
+        df = us_fn(symbol=".NDX")
         if df.empty or "close" not in df.columns:
             return "暂无"
         return trend_signal_from_close(df["close"].tolist())
@@ -499,11 +520,30 @@ def fetch_nasdaq_trend_signal() -> str:
     return "暂无"
 
 
+def fetch_sp500_trend_signal() -> str:
+    """S&P 500 temperature from daily price trend (.INX)."""
+    try:
+        import akshare as ak
+        us_fn = getattr(ak, "index_us_daily_sina", None) or getattr(
+            ak, "index_us_stock_sina"
+        )
+        df = us_fn(symbol=".INX")
+        if df.empty or "close" not in df.columns:
+            return "暂无"
+        return trend_signal_from_close(df["close"].tolist())
+    except Exception as e:
+        print(f"  [警告] 获取标普500趋势信号失败: {e}")
+    return "暂无"
+
+
 def fetch_hsi_trend_signal() -> str:
     """Hang Seng Index temperature from daily price trend."""
     try:
         import akshare as ak
-        df = ak.stock_hk_index_daily_sina(symbol="HSI")
+        hk_fn = getattr(ak, "index_hk_daily_sina", None) or getattr(
+            ak, "stock_hk_index_daily_sina"
+        )
+        df = hk_fn(symbol="HSI")
         if df.empty or "close" not in df.columns:
             return "暂无"
         return trend_signal_from_close(df["close"].tolist())
@@ -635,6 +675,7 @@ def fund_valuation_signal(
     bond_signal: str = "暂无",
     hsi_signal: str = "暂无",
     nasdaq_signal: str = "暂无",
+    sp500_signal: str = "暂无",
 ) -> str:
     """Map each holding to the closest available valuation signal."""
     name = fund.get("fund_name", "")
@@ -642,14 +683,16 @@ def fund_valuation_signal(
 
     if layer == "债券层":
         return bond_signal
+    if "港股" in name or "恒生" in name:
+        return hsi_signal
     if "中证A500" in name or "A500" in name:
         return valuation_signal(a500_pe, a500_pb, A500_PE_THRESHOLDS, A500_PB_THRESHOLDS)
-    if "沪深300" in name or "沪深 300" in name:
+    if "沪深300" in name or "沪深 300" in name or "红利" in name:
         return valuation_signal(hs300_pe, hs300_pb, HS300_PE_THRESHOLDS, HS300_PB_THRESHOLDS)
+    if "标普" in name or "S&P" in name.upper():
+        return sp500_signal if sp500_signal != "暂无" else nasdaq_signal
     if "纳斯达克" in name or "纳指" in name or "NASDAQ" in name.upper():
         return nasdaq_signal
-    if "港股" in name or "恒生" in name or "红利低波" in name:
-        return hsi_signal
     return "暂无"
 
 
@@ -698,6 +741,7 @@ def apply_dca_suggestions(
     bond_signal: str = "暂无",
     hsi_signal: str = "暂无",
     nasdaq_signal: str = "暂无",
+    sp500_signal: str = "暂无",
 ) -> list:
     for fund in funds:
         signal = fund_valuation_signal(
@@ -709,6 +753,7 @@ def apply_dca_suggestions(
             bond_signal=bond_signal,
             hsi_signal=hsi_signal,
             nasdaq_signal=nasdaq_signal,
+            sp500_signal=sp500_signal,
         )
         fund["valuation_signal"] = signal
         fund["dca_suggestion"] = dca_suggestion(
@@ -758,6 +803,7 @@ def sync_parent_page_strategy_callout(content: str) -> None:
         children = children_resp.json().get("results", [])
 
         existing_block = None
+        marker_block = None
         existing_embed_block = None
         holdings_block_id = None
         for block in children:
@@ -768,8 +814,13 @@ def sync_parent_page_strategy_callout(content: str) -> None:
             text = block_plain_text(block)
             if block.get("type") == "child_database" and text == "基金持仓":
                 holdings_block_id = block["id"]
-            if block.get("type") in ("paragraph", "callout") and ("长期投资配置方案" in text or "市场温度" in text):
-                existing_block = block
+            if block.get("type") in ("paragraph", "callout"):
+                if "<!-- MARKET_CALLOUT -->" in text and marker_block is None:
+                    marker_block = block
+                elif existing_block is None and ("🎯 长期投资配置方案" in text or "📊 市场温度" in text):
+                    existing_block = block
+        if marker_block is not None:
+            existing_block = marker_block
 
         rich_text = [{"type": "text", "text": {"content": content[:1900]}}]
         target_anchor_id = None
@@ -949,11 +1000,12 @@ def update_market_callout(
     market_marker = "<!-- MARKET_CALLOUT -->"
     if market_marker in existing_desc:
         prefix, _ = existing_desc.split(market_marker, 1)
-        strategy_text = prefix.rstrip()
+        strategy_text = prefix.rstrip().replace("债券40%，股票60%", "债券20%，股票80%")
         if PAGES_URL and "盘中估值看板" not in strategy_text and PAGES_URL not in strategy_text:
             strategy_text = f"{strategy_text}\n🔗 盘中估值看板：{PAGES_URL}".strip()
         new_desc = f"{strategy_text}\n{market_marker}\n{market_line}"
     else:
+        strategy_text = strategy_text.replace("债券40%，股票60%", "债券20%，股票80%")
         if PAGES_URL and "盘中估值看板" not in strategy_text and PAGES_URL not in strategy_text:
             strategy_text = f"{strategy_text}\n🔗 盘中估值看板：{PAGES_URL}".strip()
         new_desc = f"{strategy_text}\n{market_marker}\n{market_line}" if strategy_text else f"{market_marker}\n{market_line}"
@@ -975,29 +1027,86 @@ def update_market_callout(
 
 def calculate_rebalancing(funds: list, total_value: float) -> list:
     """
-    计算每只基金的再平衡建议
-    逻辑：
-      - |实际占比 - 目标占比| > REBALANCE_THRESHOLD → 触发建议
-      - 超配 → 建议卖出，卖出金额 = 偏离金额
-      - 低配 → 建议买入，买入金额 = 偏离金额
+    计算每只基金的再平衡建议。
+
+    支持三种口径：
+      1. 同一「功能定位」多基金合并桶（如存量限购 + 增量新通道同属「美股科技」且目标占比之和 > 0）：
+         按合计市值统一考核 ±REBALANCE_THRESHOLD 偏离，避免存量冻结基金误报或重复计算。
+      2. 独立基金且显式填写目标占比为 0%（如「卫星清退」旧基）：
+         按只出不进纳管，超阈值标记「建议卖出」并给出全部市值。
+      3. 独立常规基金 / 未填写目标占比：
+         与原有口径一致（未填为「待确认」，常规按 |实际占比 - 目标占比| > 阈值判断）。
     """
+    excluded_bucket_roles = {"卫星清退", "待清退", "观察"}
+    role_groups: dict[str, list[int]] = {}
+    for idx, fund in enumerate(funds):
+        role = (fund.get("role") or "").strip()
+        if role and role not in excluded_bucket_roles:
+            role_groups.setdefault(role, []).append(idx)
+
+    shared_buckets: dict[int, tuple[list[int], float]] = {}
+    for role, indices in role_groups.items():
+        if len(indices) >= 2:
+            group_target_pct = sum(funds[i].get("target_pct", 0) for i in indices)
+            if group_target_pct > 0:
+                for i in indices:
+                    shared_buckets[i] = (indices, group_target_pct)
+
     result = []
-    for fund in funds:
+    for idx, fund in enumerate(funds):
         current_value = fund.get("current_value", 0)
         target_pct = fund.get("target_pct", 0)
+        has_target = fund.get("has_target", bool(target_pct > 0))
         current_pct = current_value / total_value if total_value > 0 else 0
-        deviation = current_pct - target_pct  # 正值=超配，负值=低配
-        rebalance_amount = deviation * total_value
 
-        if target_pct == 0:
+        if idx in shared_buckets:
+            indices, group_target_pct = shared_buckets[idx]
+            group_value = sum(funds[i].get("current_value", 0) for i in indices)
+            group_pct = group_value / total_value if total_value > 0 else 0
+            group_deviation = group_pct - group_target_pct
+            group_diff_amount = group_value - (group_target_pct * total_value)
+
+            if target_pct == 0:
+                if group_deviation > REBALANCE_THRESHOLD and group_value > 0 and current_value > 0:
+                    share = current_value / group_value
+                    suggestion = "建议卖出"
+                    rebalance_amount = group_diff_amount * share
+                    deviation = group_deviation
+                else:
+                    suggestion = "持有"
+                    rebalance_amount = 0.0
+                    deviation = 0.0
+            else:
+                weight = target_pct / group_target_pct
+                rebalance_amount = group_diff_amount * weight
+                deviation = group_deviation
+                if abs(group_deviation) <= REBALANCE_THRESHOLD:
+                    suggestion = "持有"
+                elif group_deviation > REBALANCE_THRESHOLD:
+                    suggestion = "建议卖出" if current_value > 0 else "持有"
+                else:
+                    suggestion = "建议买入"
+        elif not has_target:
+            deviation = current_pct - target_pct
             suggestion = "待确认"
             rebalance_amount = 0
-        elif abs(deviation) <= REBALANCE_THRESHOLD:
-            suggestion = "持有"
-        elif deviation > 0:
-            suggestion = "建议卖出"
+        elif target_pct == 0:
+            deviation = current_pct
+            rebalance_amount = current_value
+            role = (fund.get("role") or "").strip()
+            if role in {"卫星清退", "待清退"}:
+                suggestion = "建议卖出" if current_value > 0 else "持有"
+            else:
+                suggestion = "建议卖出" if current_pct > REBALANCE_THRESHOLD else "持有"
         else:
-            suggestion = "建议买入"
+            deviation = current_pct - target_pct  # 正值=超配，负值=低配
+            rebalance_amount = deviation * total_value
+            if abs(deviation) <= REBALANCE_THRESHOLD:
+                suggestion = "持有"
+            elif deviation > 0:
+                suggestion = "建议卖出"
+            else:
+                suggestion = "建议买入"
 
         result.append({
             **fund,
@@ -1195,6 +1304,11 @@ def main():
     hsi_trend_signal = fetch_hsi_trend_signal()
     hsi_signal = combine_signals(hsi_dividend_signal, hsi_trend_signal)
     nasdaq_signal = fetch_nasdaq_trend_signal()
+    has_sp500 = any(
+        "标普" in f.get("fund_name", "") or "S&P" in f.get("fund_name", "").upper()
+        for f in funds
+    )
+    sp500_signal = fetch_sp500_trend_signal() if has_sp500 else "暂无"
     funds = apply_dca_suggestions(
         funds,
         hs300_pe,
@@ -1204,6 +1318,7 @@ def main():
         bond_signal=bond_signal,
         hsi_signal=hsi_signal,
         nasdaq_signal=nasdaq_signal,
+        sp500_signal=sp500_signal,
     )
 
     # 5. 更新 Notion

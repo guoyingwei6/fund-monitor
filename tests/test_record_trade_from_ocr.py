@@ -204,6 +204,16 @@ class RecordTradeFromOcrTest(unittest.TestCase):
 
         self.assertEqual(parsed, "2026-06-30")
 
+    def test_redact_sensitive_ocr_strips_card_tail(self) -> None:
+        from record_trade_from_ocr import redact_sensitive_ocr
+
+        raw = "付款方式 农业银行储蓄卡（0000）\n另一行 招商银行信用卡(1234)"
+        redacted = redact_sensitive_ocr(raw)
+        self.assertNotIn("0000", redacted)
+        self.assertNotIn("1234", redacted)
+        self.assertIn("农业银行储蓄卡", redacted)
+        self.assertIn("招商银行信用卡", redacted)
+
 
 if __name__ == "__main__":
     unittest.main()
