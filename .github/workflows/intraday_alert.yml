@@ -2,7 +2,7 @@ name: 基金盘中异动监控与提醒
 
 on:
   schedule:
-    # 仅午盘兜底巡检（主触发已切至 VPS racknerd-b9df58f 准点调用 workflow_dispatch）
+    # 仅午盘兜底巡检（主触发已切至 Cloudflare Worker fund-image Cron Trigger: 5,20,35,50 5-6 * * MON-FRI）
     # 对应北京时间工作日 14:27（早盘静音不推送，避开整点/半点拥堵）
     - cron: "27 6 * * 1-5"
   workflow_dispatch:

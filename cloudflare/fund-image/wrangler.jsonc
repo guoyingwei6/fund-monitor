@@ -7,6 +7,9 @@
   "routes": [
     { "pattern": "fund.guoyingwei.top", "custom_domain": true }
   ],
+  "triggers": {
+    "crons": ["5,20,35,50 5-6 * * MON-FRI"]
+  },
   "vars": {
     "AI_MODEL": "@cf/qwen/qwen3.8-27b",
     "GITHUB_REPOSITORY": "guoyingwei6/fund-monitor",

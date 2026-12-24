@@ -30,13 +30,6 @@ function reply(body, status = 200, extraHeaders = {}) {
   });
 }
 
-function toBoolFlag(value) {
-  if (value === true || value === "true" || value === 1 || value === "1") {
-    return "true";
-  }
-  return "false";
-}
-
 function parseSinaQuotesText(text) {
   const quotes = {};
   const pattern = /var hq_str_fu_(\d{6})="([^"]*)";/g;
@@ -66,7 +59,48 @@ function parseSinaQuotesText(text) {
   return quotes;
 }
 
+async function dispatchIntradayWorkflow(env, { testFlag = "false", forceFlag = "false" } = {}) {
+  const resp = await fetch(
+    `https://api.github.com/repos/${env.GITHUB_REPOSITORY}/actions/workflows/intraday_alert.yml/dispatches`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2026-03-10",
+        "User-Agent": "fund-image-worker",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        ref: env.GITHUB_REF,
+        inputs: {
+          test_notification: testFlag,
+          force_check: forceFlag,
+        },
+      }),
+    },
+  );
+  if (!resp.ok) {
+    throw new Error(`GitHub dispatch failed with HTTP ${resp.status}`);
+  }
+  await resp.body?.cancel();
+  return resp.status;
+}
+
 export default {
+  async scheduled(controller, env) {
+    if (!env.GITHUB_TOKEN || !env.GITHUB_REPOSITORY || !env.GITHUB_REF) {
+      throw new Error("GitHub配置不完整");
+    }
+    const status = await dispatchIntradayWorkflow(env);
+    console.log(JSON.stringify({
+      message: "intraday_alert workflow_dispatch accepted",
+      cron: controller.cron,
+      scheduledTime: controller.scheduledTime,
+      status,
+    }));
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -108,62 +142,8 @@ export default {
       }
     }
 
-    // 2. VPS 准点调度入口：转发 workflow_dispatch 至 intraday_alert.yml
-    if (path === "/trigger-intraday") {
-      if (request.method !== "POST") {
-        return reply({ error: "仅支持 POST /trigger-intraday" }, 405);
-      }
-      if (!env.CRON_SECRET) {
-        return reply({ error: "未配置CRON_SECRET" }, 503);
-      }
-      if (request.headers.get("Authorization") !== `Bearer ${env.CRON_SECRET}`) {
-        return reply({ error: "调度口令无效" }, 401);
-      }
-      if (!env.GITHUB_TOKEN || !env.GITHUB_REPOSITORY || !env.GITHUB_REF) {
-        return reply({ error: "GitHub配置不完整" }, 503);
-      }
-      let payload = {};
-      try {
-        const rawText = await request.text();
-        if (rawText.trim()) payload = JSON.parse(rawText);
-      } catch {
-        return reply({ error: "请求体须为有效JSON" }, 400);
-      }
-      const testFlag = toBoolFlag(payload?.test_notification);
-      const forceFlag = toBoolFlag(payload?.force_check);
-      let response;
-      try {
-        response = await fetch(
-          `https://api.github.com/repos/${env.GITHUB_REPOSITORY}/actions/workflows/intraday_alert.yml/dispatches`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-              Accept: "application/vnd.github+json",
-              "X-GitHub-Api-Version": "2026-03-10",
-              "User-Agent": "fund-image-worker",
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              ref: env.GITHUB_REF,
-              inputs: {
-                test_notification: testFlag,
-                force_check: forceFlag,
-              },
-            }),
-          },
-        );
-      } catch {
-        return reply({ error: "GitHub请求中断，调度状态未知" }, 502);
-      }
-      if (!response.ok) {
-        return reply({ error: `GitHub返回HTTP ${response.status}，请检查Actions权限及凭据` }, 502);
-      }
-      return reply({ status: "dispatched", workflow: "intraday_alert.yml" }, 202);
-    }
-
     if (request.method !== "POST" || !["/recognize", "/import"].includes(path)) {
-      return reply({ error: "仅支持POST /recognize、/import、/trigger-intraday或GET /quotes" }, 404);
+      return reply({ error: "仅支持POST /recognize、/import或GET /quotes" }, 404);
     }
     if (!env.UPLOAD_TOKEN) return reply({ error: "未配置UPLOAD_TOKEN" }, 503);
     if (request.headers.get("Authorization") !== `Bearer ${env.UPLOAD_TOKEN}`) {

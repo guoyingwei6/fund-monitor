@@ -1359,10 +1359,10 @@
     var inside = inTradingSession(now);
     if (inside) {
       setStatus("running", "云端监控中 · 交易时段");
-      el.statusPill.setAttribute("title", "VPS 准点触发 GitHub Actions 仅午盘（13:05-15:02）自动巡检并推送 Bark，早盘静音不推送。");
+      el.statusPill.setAttribute("title", "Cloudflare Cron 准点触发 GitHub Actions 仅午盘（13:05-14:50）自动巡检并推送 Bark，早盘静音不推送。");
     } else {
       setStatus("open", "云端已就绪 · 休市中");
-      el.statusPill.setAttribute("title", "当前处于休市时段。每个交易日午盘 13:05-15:02 将由 VPS 准点触发 GitHub Actions 巡检并推送 Bark（早盘静音不推送）。");
+      el.statusPill.setAttribute("title", "当前处于休市时段。每个交易日午盘 13:05-14:50 将由 Cloudflare Cron 准点触发 GitHub Actions 巡检并推送 Bark（早盘静音不推送）。");
     }
   }
 
