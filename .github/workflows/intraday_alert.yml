@@ -2,9 +2,8 @@ name: 基金盘中异动监控与提醒
 
 on:
   schedule:
-    # 兜底巡检（主触发已切至 VPS racknerd-b9df58f 准点调用 workflow_dispatch）
-    # 对应北京时间 10:07 与 14:27（避开整点/半点拥堵）
-    - cron: "7 2 * * 1-5"
+    # 仅午盘兜底巡检（主触发已切至 VPS racknerd-b9df58f 准点调用 workflow_dispatch）
+    # 对应北京时间工作日 14:27（早盘静音不推送，避开整点/半点拥堵）
     - cron: "27 6 * * 1-5"
   workflow_dispatch:
     inputs:

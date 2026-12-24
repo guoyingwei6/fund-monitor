@@ -109,9 +109,9 @@ def is_trading_hours(now: datetime) -> tuple[bool, str]:
         return False, "周末休市"
 
     minutes = now.hour * 60 + now.minute
-    # 早盘 09:25 - 11:35 (包含开盘集合竞价与缓冲)
+    # 早盘 09:25 - 11:35 默认静音（场外基金按 15:00 收盘净值结算，仅午盘提醒）
     if 565 <= minutes <= 695:
-        return True, "早盘时段"
+        return False, "早盘静音时段(仅午盘12:55后提醒)"
     # 午盘 12:55 - 15:05 (包含午间准备与收盘缓冲)
     if 775 <= minutes <= 905:
         return True, "午盘时段"
