@@ -188,11 +188,19 @@ def export_pages_funds(funds: list[dict], output_path: str | None = None) -> str
         layer = str(f.get("asset_layer", "")).strip()
         if not code or not name:
             continue
+        if "shares" in f and float(f.get("shares") or 0) <= 0 and not f.get("has_target", False):
+            continue
 
+        is_us_qdii = (
+            "QDII" in name
+            or "纳斯达克" in name
+            or "美股" in name
+            or ("标普" in name and "红利" not in name and "A股" not in name)
+        )
         if "债" in layer or "债" in name:
             up_pct = 0.5
             down_pct = 0.5
-        elif any(k in name for k in ("QDII", "纳斯达克", "标普")):
+        elif is_us_qdii:
             up_pct = 2.0
             down_pct = 2.0
         else:
