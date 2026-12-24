@@ -31,11 +31,11 @@ class FundIntradayAlertTest(unittest.TestCase):
 
     def test_is_trading_hours_workday_sessions(self) -> None:
         # 2026-09-11 为周五
-        # 10:00 早盘
+        # 10:00 早盘静音
         dt_morning = datetime(2026, 9, 11, 10, 0, tzinfo=CST)
         is_trading, reason = is_trading_hours(dt_morning)
-        self.assertTrue(is_trading)
-        self.assertEqual(reason, "早盘时段")
+        self.assertFalse(is_trading)
+        self.assertEqual(reason, "早盘静音时段(仅午盘12:55后提醒)")
 
         # 12:00 午休
         dt_lunch = datetime(2026, 9, 11, 12, 0, tzinfo=CST)
@@ -54,11 +54,16 @@ class FundIntradayAlertTest(unittest.TestCase):
         self.assertFalse(is_trading)
 
     def test_is_trading_hours_monday_morning(self) -> None:
-        # 2026-09-14 为周一，10:00 属于正常早盘时段
+        # 2026-09-14 为周一，10:00 处于早盘静音时段，14:30 属于午盘提醒时段
         dt_mon = datetime(2026, 9, 14, 10, 0, tzinfo=CST)
         is_trading, reason = is_trading_hours(dt_mon)
-        self.assertTrue(is_trading)
-        self.assertEqual(reason, "早盘时段")
+        self.assertFalse(is_trading)
+        self.assertEqual(reason, "早盘静音时段(仅午盘12:55后提醒)")
+
+        dt_mon_pm = datetime(2026, 9, 14, 14, 30, tzinfo=CST)
+        is_trading_pm, reason_pm = is_trading_hours(dt_mon_pm)
+        self.assertTrue(is_trading_pm)
+        self.assertEqual(reason_pm, "午盘时段")
 
     def test_is_cn_trade_day_weekend(self) -> None:
         sat = date(2026, 9, 12)
