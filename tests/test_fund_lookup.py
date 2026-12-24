@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 from fund_lookup import (
     fetch_fund_profile,
     fetch_quotes,
+    parse_sina_intraday_quote,
     parse_tencent_fund_quote,
     parse_trade_status_html,
     parse_tracking_error_html,
@@ -27,6 +28,18 @@ class FundLookupTest(unittest.TestCase):
         self.assertIsNone(quotes["016452"]["est_nav"])
         self.assertEqual(quotes["016452"]["source"], "tencent")
         self.assertEqual(quotes["022459"]["est_nav"], 1.07)
+
+    def test_parse_sina_intraday_quote(self) -> None:
+        raw = (
+            'var hq_str_fu_018463='
+            '"德邦稳盈增长灵活配置混合C,11:31:00,0.8163,0.7877,0.7877,0.0286,3.6358,2026-12-24";'
+        )
+        quotes = parse_sina_intraday_quote(raw)
+        self.assertIn("018463", quotes)
+        self.assertEqual(quotes["018463"]["est_nav"], 0.8163)
+        self.assertEqual(quotes["018463"]["est_rate"], 3.6358)
+        self.assertEqual(quotes["018463"]["gztime"], "2026-12-24 11:31:00")
+        self.assertEqual(quotes["018463"]["source"], "sina")
 
     def test_parse_trade_status_and_tracking_error_html(self) -> None:
         page_html = "<div>交易状态：限大额（单日累计购买上限10.00元）&nbsp;开放赎回 购买手续费：1.20%</div>"

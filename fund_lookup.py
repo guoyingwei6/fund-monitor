@@ -90,8 +90,59 @@ def fetch_tencent_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
     return parse_tencent_fund_quote(resp.text)
 
 
+def parse_sina_intraday_quote(text: str) -> dict[str, dict[str, Any]]:
+    """解析新浪财经场外基金盘中实时估值返回文本（如 var hq_str_fu_018463="..."）。"""
+    quotes: dict[str, dict[str, Any]] = {}
+    pattern = re.compile(r'var hq_str_fu_(\d{6})="([^"]*)";')
+    for match in pattern.finditer(text):
+        code = match.group(1)
+        raw_val = match.group(2).strip()
+        if not raw_val:
+            continue
+        parts = raw_val.split(",")
+        if len(parts) < 8:
+            continue
+        est_nav = _parse_float(parts[2])
+        nav = _parse_float(parts[3])
+        est_rate = _parse_float(parts[6])
+        date_str = parts[7].strip()
+        time_str = parts[1].strip()
+        gztime = f"{date_str} {time_str}".strip() if (date_str or time_str) else ""
+        quotes[code] = {
+            "code": code,
+            "name": parts[0].strip(),
+            "nav": nav,
+            "nav_date": date_str,
+            "est_nav": est_nav,
+            "est_rate": est_rate,
+            "gztime": gztime,
+            "source": "sina",
+        }
+    return quotes
+
+
+def fetch_sina_intraday_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
+    """通过新浪财经接口批量拉取场外基金盘中实时估值（补齐东财停供的 GSZ/GSZZL）。"""
+    clean_codes = [c.strip() for c in codes if c.strip()]
+    if not clean_codes:
+        return {}
+    list_param = ",".join(f"fu_{c}" for c in clean_codes)
+    url = f"https://hq.sinajs.cn/list={list_param}"
+    headers = {
+        "Referer": "https://finance.sina.com.cn",
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+        ),
+    }
+    resp = requests.get(url, headers=headers, timeout=10)
+    resp.raise_for_status()
+    resp.encoding = "gbk"
+    return parse_sina_intraday_quote(resp.text)
+
+
 def fetch_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
-    """批量拉取确认净值与盘中估值（优先东财移动端 JSON，失败自动回退腾讯极简行情）。"""
+    """批量拉取确认净值与盘中估值（东财主源 + 腾讯净值兜底 + 新浪盘中估值补齐）。"""
     clean_codes = [c.strip() for c in codes if c.strip()]
     if not clean_codes:
         return {}
@@ -135,6 +186,25 @@ def fetch_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
             fallback = fetch_tencent_quotes(missing)
             quotes.update(fallback)
         except Exception:
+            pass
+
+    need_intraday = [
+        c for c in clean_codes if c in quotes and quotes[c].get("est_rate") is None
+    ]
+    if need_intraday:
+        try:
+            sina_map = fetch_sina_intraday_quotes(need_intraday)
+            for c, sq in sina_map.items():
+                target = quotes.get(c)
+                if not target:
+                    continue
+                if target.get("est_nav") is None and sq.get("est_nav") is not None:
+                    target["est_nav"] = sq["est_nav"]
+                if target.get("est_rate") is None and sq.get("est_rate") is not None:
+                    target["est_rate"] = sq["est_rate"]
+                if not target.get("gztime") and sq.get("gztime"):
+                    target["gztime"] = sq["gztime"]
+        except (Exception, StopIteration):
             pass
 
     return quotes
