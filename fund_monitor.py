@@ -355,7 +355,7 @@ DEFAULT_STRATEGY_DESCRIPTION = "\n".join([
     "🎯 长期投资配置方案：",
     "⏳ 目标持有期：30年",
     "📈 预期年化：6-9%，进取目标10%",
-    "⚖️ 配置比例：债券40%，股票60%",
+    "⚖️ 配置比例：债券20%，股票80%",
     f"🔗 盘中估值看板：{PAGES_URL}",
 ])
 
@@ -683,16 +683,16 @@ def fund_valuation_signal(
 
     if layer == "债券层":
         return bond_signal
+    if "港股" in name or "恒生" in name:
+        return hsi_signal
     if "中证A500" in name or "A500" in name:
         return valuation_signal(a500_pe, a500_pb, A500_PE_THRESHOLDS, A500_PB_THRESHOLDS)
-    if "沪深300" in name or "沪深 300" in name:
+    if "沪深300" in name or "沪深 300" in name or "红利" in name:
         return valuation_signal(hs300_pe, hs300_pb, HS300_PE_THRESHOLDS, HS300_PB_THRESHOLDS)
     if "标普" in name or "S&P" in name.upper():
         return sp500_signal if sp500_signal != "暂无" else nasdaq_signal
     if "纳斯达克" in name or "纳指" in name or "NASDAQ" in name.upper():
         return nasdaq_signal
-    if "港股" in name or "恒生" in name or "红利低波" in name:
-        return hsi_signal
     return "暂无"
 
 
@@ -1000,11 +1000,12 @@ def update_market_callout(
     market_marker = "<!-- MARKET_CALLOUT -->"
     if market_marker in existing_desc:
         prefix, _ = existing_desc.split(market_marker, 1)
-        strategy_text = prefix.rstrip()
+        strategy_text = prefix.rstrip().replace("债券40%，股票60%", "债券20%，股票80%")
         if PAGES_URL and "盘中估值看板" not in strategy_text and PAGES_URL not in strategy_text:
             strategy_text = f"{strategy_text}\n🔗 盘中估值看板：{PAGES_URL}".strip()
         new_desc = f"{strategy_text}\n{market_marker}\n{market_line}"
     else:
+        strategy_text = strategy_text.replace("债券40%，股票60%", "债券20%，股票80%")
         if PAGES_URL and "盘中估值看板" not in strategy_text and PAGES_URL not in strategy_text:
             strategy_text = f"{strategy_text}\n🔗 盘中估值看板：{PAGES_URL}".strip()
         new_desc = f"{strategy_text}\n{market_marker}\n{market_line}" if strategy_text else f"{market_marker}\n{market_line}"

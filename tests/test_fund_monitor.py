@@ -365,6 +365,35 @@ class FundMonitorTest(unittest.TestCase):
             ),
             "高估",
         )
+        # 南方标普红利低波50 为 A 股红利策略，应使用沪深300 估值而非美股标普或港股恒生
+        a_share_sp_div = {"fund_name": "南方标普红利低波50ETF联接A", "asset_layer": "股票层"}
+        self.assertEqual(
+            fund_valuation_signal(
+                a_share_sp_div,
+                12.69,
+                1.34,
+                21.48,
+                1.89,
+                hsi_signal="低估",
+                nasdaq_signal="高估",
+                sp500_signal="高估",
+            ),
+            "正常",
+        )
+        hk_div = {"fund_name": "易方达恒生港股通红利低波动ETF联接A", "asset_layer": "股票层"}
+        self.assertEqual(
+            fund_valuation_signal(
+                hk_div,
+                12.69,
+                1.34,
+                21.48,
+                1.89,
+                hsi_signal="低估",
+                nasdaq_signal="高估",
+                sp500_signal="高估",
+            ),
+            "低估",
+        )
 
     @patch("fund_monitor.requests.patch")
     @patch("fund_monitor.requests.get")
