@@ -7,17 +7,30 @@ from unittest.mock import patch, MagicMock
 
 from fund_intraday_alert import (
     CST,
-    is_trading_hours,
-    is_cn_trade_day,
-    is_us_qdii_fund,
-    get_notion_funds,
-    send_bark_alert,
-    load_state,
-    save_state,
+    DEFAULT_STRATEGY_DESCRIPTION,
+    INTRADAY_DECISION_END,
+    INTRADAY_DECISION_START,
+    MARKET_CALLOUT_MARKER,
+    analyze_recent_trades,
+    build_alert_message,
+    build_intraday_decision_summary,
+    evaluate_intraday_portfolio,
     export_quotes_snapshot,
+    fetch_realtime_quotes,
+    fetch_recent_trades,
     fetch_sina_quotes,
     fetch_target_etf_quotes,
-    fetch_realtime_quotes,
+    get_notion_funds,
+    has_today_notion_decision,
+    is_cn_trade_day,
+    is_decision_window,
+    is_trading_hours,
+    is_us_qdii_fund,
+    load_state,
+    main,
+    save_state,
+    send_bark_alert,
+    sync_notion_intraday_decision,
 )
 
 
@@ -327,6 +340,816 @@ class FundIntradayAlertTest(unittest.TestCase):
         self.assertEqual(quotes["022459"]["underlying"], "sz159361")
         self.assertEqual(quotes["018463"]["est_rate"], 3.5)
         self.assertIn("前十重仓股估算", quotes["018463"]["quote_source"])
+
+    # ── 新增：Notion 字段读取、流水测算、14:35 决策引擎测试 ──────────
+
+    @patch("fund_intraday_alert.requests.post")
+    def test_get_notion_funds_reads_role_rich_text_first_and_extra_fields(
+        self, mock_post: MagicMock
+    ) -> None:
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "results": [
+                {
+                    "id": "page-a500",
+                    "properties": {
+                        "基金代码": {"rich_text": [{"plain_text": "022459"}]},
+                        "基金名称": {"title": [{"plain_text": "易方达中证A500ETF联接A"}]},
+                        "资产层": {"select": {"name": "股票层"}},
+                        "功能定位": {
+                            "rich_text": [{"plain_text": "A股宽基"}],
+                            "select": {"name": "旧选项"},
+                        },
+                        "持有份额": {"number": 1000},
+                        "目标占比": {"rich_text": [{"plain_text": "25%"}]},
+                        "当前净值": {"number": 1.0632},
+                        "估值信号": {"select": {"name": "低估"}},
+                        "月定投": {"number": 2000},
+                    },
+                },
+                {
+                    "id": "page-sat",
+                    "properties": {
+                        "基金代码": {"rich_text": [{"plain_text": "025491"}]},
+                        "基金名称": {"title": [{"plain_text": "平安卫星ETF联接C"}]},
+                        "资产层": {"select": {"name": "股票层"}},
+                        "功能定位": {"rich_text": [{"plain_text": "卫星清退"}]},
+                        "持有份额": {"number": 500},
+                        "目标占比": {"rich_text": [{"plain_text": "0%"}]},
+                        "当前净值": {"number": 1.12},
+                        "估值信号": {"select": None},
+                        "月定投": {"number": None},
+                    },
+                },
+                {
+                    "id": "page-blank",
+                    "properties": {
+                        "基金代码": {"rich_text": [{"plain_text": "000015"}]},
+                        "基金名称": {"title": [{"plain_text": "华夏纯债债券A"}]},
+                        "资产层": {"select": {"name": "债券层"}},
+                        "功能定位": {"select": {"name": "防御债底"}},
+                        "持有份额": {"number": 800},
+                        "目标占比": {"rich_text": []},
+                        "当前净值": {"number": 1.25},
+                    },
+                },
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        with patch("fund_intraday_alert.NOTION_TOKEN", "test-token"):
+            funds = get_notion_funds()
+
+        by_code = {f["fund_code"]: f for f in funds}
+        self.assertEqual(by_code["022459"]["page_id"], "page-a500")
+        self.assertEqual(by_code["022459"]["role"], "A股宽基")
+        self.assertTrue(by_code["022459"]["has_target"])
+        self.assertEqual(by_code["022459"]["prev_nav"], 1.0632)
+        self.assertEqual(by_code["022459"]["valuation_signal"], "低估")
+        self.assertEqual(by_code["022459"]["monthly_dca"], 2000.0)
+
+        self.assertEqual(by_code["025491"]["role"], "卫星清退")
+        self.assertTrue(by_code["025491"]["has_target"])
+        self.assertEqual(by_code["025491"]["target_ratio"], 0.0)
+        self.assertEqual(by_code["025491"]["valuation_signal"], "暂无")
+        self.assertEqual(by_code["025491"]["monthly_dca"], 0.0)
+
+        self.assertEqual(by_code["000015"]["role"], "防御债底")
+        self.assertFalse(by_code["000015"]["has_target"])
+        self.assertEqual(by_code["000015"]["prev_nav"], 1.25)
+
+    def test_evaluate_portfolio_pure_bond_nav_fallback(self) -> None:
+        funds = [
+            {
+                "page_id": "p-bond-1",
+                "fund_code": "000015",
+                "fund_name": "华夏纯债债券A",
+                "asset_layer": "债券层",
+                "role": "债底",
+                "shares": 1000.0,
+                "target_ratio": 0.20,
+                "has_target": True,
+                "prev_nav": 1.20,
+                "valuation_signal": "正常",
+            },
+            {
+                "page_id": "p-bond-2",
+                "fund_code": "000016",
+                "fund_name": "示例短债A",
+                "asset_layer": "债券层",
+                "role": "短债",
+                "shares": 500.0,
+                "target_ratio": 0.10,
+                "has_target": True,
+                "prev_nav": 1.10,
+                "valuation_signal": "正常",
+            },
+        ]
+        quotes = {
+            "000015": {"est_nav": None, "nav": 1.25, "est_rate": None},
+            "000016": {"est_nav": None, "nav": None, "est_rate": None},
+        }
+        evaluated = evaluate_intraday_portfolio(funds, quotes)
+        by_code = {x["fund_code"]: x for x in evaluated}
+        self.assertEqual(by_code["000015"]["ref_nav"], 1.25)
+        self.assertAlmostEqual(by_code["000015"]["projected_value"], 1250.0, places=2)
+        self.assertEqual(by_code["000016"]["ref_nav"], 1.10)
+        self.assertAlmostEqual(by_code["000016"]["projected_value"], 550.0, places=2)
+
+    @patch("fund_intraday_alert.requests.post")
+    def test_fetch_recent_trades_graceful_degradation(self, mock_post: MagicMock) -> None:
+        with patch("fund_intraday_alert.NOTION_TOKEN", ""):
+            self.assertEqual(fetch_recent_trades(), [])
+            mock_post.assert_not_called()
+
+        mock_post.side_effect = RuntimeError("timeout")
+        with patch("fund_intraday_alert.NOTION_TOKEN", "test-token"):
+            self.assertEqual(fetch_recent_trades(), [])
+
+    def _make_trade_page(
+        self,
+        fund_page_id: str,
+        trade_type: str,
+        status: str,
+        trade_date: str,
+        amount: float = 0.0,
+        pending_amount: float | None = None,
+        share_delta: float | None = None,
+        apply_date: str | None = None,
+        confirm_date: str | None = None,
+    ) -> dict:
+        props = {
+            "基金": {"relation": [{"id": fund_page_id}]},
+            "类型": {"select": {"name": trade_type}},
+            "状态": {"select": {"name": status}},
+            "日期": {"date": {"start": trade_date}},
+            "金额": {"number": amount},
+        }
+        if pending_amount is not None:
+            props["待确认金额"] = {"number": pending_amount}
+        if share_delta is not None:
+            props["份额变动"] = {"number": share_delta}
+        if apply_date is not None:
+            props["买入时间"] = {"date": {"start": apply_date}}
+        if confirm_date is not None:
+            props["确认日期"] = {"date": {"start": confirm_date}}
+        return {"properties": props}
+
+    def test_analyze_recent_trades_in_transit_and_stale_pending(self) -> None:
+        today = date(2026, 12, 25)
+        funds = [
+            {
+                "page_id": "p-a500",
+                "fund_code": "022459",
+                "fund_name": "易方达中证A500ETF联接A",
+                "shares": 1000.0,
+                "prev_nav": 1.0,
+            }
+        ]
+        quotes = {"022459": {"est_nav": 1.0, "nav": 1.0}}
+        trades = [
+            # 最新持仓快照 2026-12-20
+            self._make_trade_page("p-a500", "持仓快照", "已确认", "2026-12-20", amount=1000.0),
+            # 早于快照的待确认买入：忽略（已含在快照里）
+            self._make_trade_page("p-a500", "买入", "待确认", "2026-12-19", amount=300.0),
+            # 等于快照日期的待确认买入：忽略
+            self._make_trade_page("p-a500", "买入", "待确认", "2026-12-20", amount=400.0),
+            # 晚于快照且 <=7d 的待确认买入：计入 (+500, 待确认金额优先)
+            self._make_trade_page("p-a500", "买入", "待确认", "2026-12-24", amount=100.0, pending_amount=500.0),
+            # 晚于快照且 <=7d 的待确认卖出：扣减 (-200)
+            self._make_trade_page("p-a500", "卖出", "待确认", "2026-12-23", amount=200.0),
+            # 不属于任何已加载基金的流水：跳过
+            self._make_trade_page("p-other", "买入", "待确认", "2026-12-24", amount=999.0),
+        ]
+        info = analyze_recent_trades(funds, trades, quotes, today)["022459"]
+        self.assertEqual(info["latest_snapshot_date"], "2026-12-20")
+        self.assertEqual(info["in_transit_buy"], 500.0)
+        self.assertEqual(info["in_transit_sell"], 200.0)
+        self.assertEqual(info["net_in_transit_amount"], 300.0)
+        self.assertEqual(info["in_transit_count"], 2)
+        self.assertFalse(info["has_stale_pending"])
+        self.assertEqual(info["stale_pending_count"], 0)
+        # <= 快照日期的两笔买入 (300+400=700) 已计入持有份额且未满 8 天，锁定 700；
+        # 未入账的待确认买入 (>快照日, 500) 不得重复锁定持有份额
+        self.assertEqual(info["locked_confirmed_shares"], 700.0)
+        self.assertEqual(info["penalty_free_shares"], 300.0)
+
+        # 测试 >7d 的过期未更新待确认订单：不计入净在途，标记 stale_pending
+        stale_trades = [
+            self._make_trade_page("p-a500", "买入", "待确认", "2026-12-10", amount=600.0),
+        ]
+        stale_info = analyze_recent_trades(funds, stale_trades, quotes, today)["022459"]
+        self.assertEqual(stale_info["net_in_transit_amount"], 0.0)
+        self.assertEqual(stale_info["in_transit_count"], 0)
+        self.assertTrue(stale_info["has_stale_pending"])
+        self.assertEqual(stale_info["stale_pending_count"], 1)
+
+        evaluated = evaluate_intraday_portfolio(funds, quotes, {"022459": stale_info})
+        summary = build_intraday_decision_summary(
+            evaluated, datetime(2026, 12, 25, 14, 35, tzinfo=CST), stale_pending_funds=["易方达中证A500ETF联接A(022459)"]
+        )
+        self.assertIn("待确认超7天未更新", summary["bark_body"])
+        self.assertIn("请补发持仓快照", summary["notion_block"])
+
+    def test_analyze_recent_trades_fifo_lockup_domestic_vs_qdii(self) -> None:
+        today = date(2026, 12, 25)
+        funds = [
+            {
+                "page_id": "p-dom",
+                "fund_code": "022459",
+                "fund_name": "易方达中证A500ETF联接A",
+                "shares": 1000.0,
+                "prev_nav": 2.0,
+            },
+            {
+                "page_id": "p-qdii",
+                "fund_code": "022525",
+                "fund_name": "天弘纳斯达克100指数发起(QDII)D",
+                "shares": 1000.0,
+                "prev_nav": 2.0,
+            },
+        ]
+        quotes = {
+            "022459": {"est_nav": 2.0, "nav": 2.0},
+            "022525": {"est_nav": 2.0, "nav": 2.0},
+        }
+        trades = [
+            # 国内 confirm_date=12-20 -> (26 - 20)=6 < 7 锁定 (share_delta=100)
+            self._make_trade_page("p-dom", "买入", "已确认", "2026-12-19", amount=200.0, share_delta=100.0, confirm_date="2026-12-20"),
+            # 国内 confirm_date=12-19 -> (26 - 19)=7 解锁
+            self._make_trade_page("p-dom", "买入", "已确认", "2026-12-18", amount=200.0, share_delta=120.0, confirm_date="2026-12-19"),
+            # 国内无 confirm_date，apply_date=12-18 -> 7d < 8d 锁定，金额折算 300/2.0 = 150 份
+            self._make_trade_page("p-dom", "买入", "已确认", "2026-12-18", amount=300.0, apply_date="2026-12-18"),
+            # 国内无 confirm_date，apply_date=12-17 -> 8d >= 8d 解锁
+            self._make_trade_page("p-dom", "买入", "已确认", "2026-12-17", amount=400.0, apply_date="2026-12-17"),
+            # 国内未反映的待确认买入：不得重复锁定
+            self._make_trade_page("p-dom", "买入", "待确认", "2026-12-24", amount=500.0, share_delta=250.0),
+
+            # QDII 无 confirm_date，apply_date=12-16 -> 9d < 10d 锁定 (share_delta=200)
+            self._make_trade_page("p-qdii", "买入", "已确认", "2026-12-16", amount=400.0, share_delta=200.0, apply_date="2026-12-16"),
+            # QDII 无 confirm_date，apply_date=12-15 -> 10d >= 10d 解锁
+            self._make_trade_page("p-qdii", "买入", "已确认", "2026-12-15", amount=400.0, share_delta=150.0, apply_date="2026-12-15"),
+        ]
+        info = analyze_recent_trades(funds, trades, quotes, today)
+        self.assertEqual(info["022459"]["locked_confirmed_shares"], 250.0)
+        self.assertEqual(info["022459"]["penalty_free_shares"], 750.0)
+        self.assertEqual(info["022525"]["locked_confirmed_shares"], 200.0)
+        self.assertEqual(info["022525"]["penalty_free_shares"], 800.0)
+
+    def test_dual_track_buy_rebalance_and_tactical_drop(self) -> None:
+        now = datetime(2026, 12, 25, 14, 35, tzinfo=CST)
+        # 场景 A: 低配 rebal buy (含在途资金提示) + 平衡态大跌有 monthly_dca + 平衡态大跌无 monthly_dca
+        funds = [
+            {
+                "page_id": "p1",
+                "fund_code": "008163",
+                "fund_name": "红利低波50",
+                "asset_layer": "股票层",
+                "role": "A股红利",
+                "shares": 1000.0,
+                "target_ratio": 0.30,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+                "monthly_dca": 1000.0,
+            },
+            {
+                "page_id": "p2",
+                "fund_code": "022459",
+                "fund_name": "中证A500",
+                "asset_layer": "股票层",
+                "role": "A股宽基",
+                "shares": 3500.0,
+                "target_ratio": 0.35,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "低估",
+                "monthly_dca": 2000.0,
+            },
+            {
+                "page_id": "p3",
+                "fund_code": "021457",
+                "fund_name": "港股红利",
+                "asset_layer": "股票层",
+                "role": "港股红利",
+                "shares": 3500.0,
+                "target_ratio": 0.35,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+                "monthly_dca": 0.0,
+            },
+        ]
+        quotes = {
+            "008163": {"est_nav": 1.0, "est_rate": -2.0},
+            "022459": {"est_nav": 1.0, "est_rate": -1.8},
+            "021457": {"est_nav": 1.0, "est_rate": -1.6},
+        }
+        trade_info = {
+            "008163": {"net_in_transit_amount": 500.0, "in_transit_count": 1, "penalty_free_shares": 1000.0},
+        }
+        evaluated = evaluate_intraday_portfolio(funds, quotes, trade_info)
+        # total = 1500 + 3500 + 3500 = 8500; 008163 = 17.6% vs 30% -> 建议买入
+        summary = build_intraday_decision_summary(evaluated, now)
+        self.assertTrue(summary["has_action"])
+        self.assertEqual(summary["level"], "timeSensitive")
+        types_by_code = {a["fund_code"]: a for a in summary["actions"]}
+        self.assertEqual(types_by_code["008163"]["type"], "rebalance_buy")
+        self.assertIn("已计入在途 +¥500", types_by_code["008163"]["text"])
+        # 022459 偏离 +6.2% (>= +5%) -> 大跌但被纪律抑制，不得触发加仓！
+        self.assertNotIn("022459", types_by_code)
+        self.assertIn("虽大跌但桶已超配/高估，按纪律忍住不加", summary["bark_body"])
+        self.assertNotIn("021457", types_by_code)
+
+        # 场景 B: 平衡态大跌，分别验证有 monthly_dca 与无 monthly_dca（绝不编造金额）
+        funds_bal = [
+            {
+                "page_id": "p-a",
+                "fund_code": "022459",
+                "fund_name": "中证A500",
+                "asset_layer": "股票层",
+                "role": "A股宽基",
+                "shares": 5000.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "低估",
+                "monthly_dca": 2000.0,
+            },
+            {
+                "page_id": "p-b",
+                "fund_code": "021457",
+                "fund_name": "港股红利",
+                "asset_layer": "股票层",
+                "role": "港股红利",
+                "shares": 5000.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+                "monthly_dca": 0.0,
+            },
+        ]
+        quotes_bal = {
+            "022459": {"est_nav": 1.0, "est_rate": -2.0},
+            "021457": {"est_nav": 1.0, "est_rate": -2.0},
+        }
+        eval_bal = evaluate_intraday_portfolio(funds_bal, quotes_bal)
+        sum_bal = build_intraday_decision_summary(eval_bal, now)
+        act_bal = {a["fund_code"]: a for a in sum_bal["actions"]}
+        # 低估平衡态倍率 150%，(2000/4)*1.5 = 750
+        self.assertEqual(act_bal["022459"]["type"], "tactical_buy")
+        self.assertEqual(act_bal["022459"]["amount"], 750.0)
+        self.assertIn("¥750", act_bal["022459"]["text"])
+        # 无月定投基数：amount=None，无 ¥ 金额，明确提示
+        self.assertEqual(act_bal["021457"]["type"], "tactical_buy")
+        self.assertIsNone(act_bal["021457"]["amount"])
+        self.assertEqual(act_bal["021457"]["multiplier"], "100%")
+        self.assertIn("Notion 未配置月定投基数", act_bal["021457"]["text"])
+        self.assertNotIn("¥", act_bal["021457"]["text"])
+
+        # 场景 C: 估值「高估」即使未超配也抑制战术加仓
+        funds_bal[1]["valuation_signal"] = "高估"
+        eval_hv = evaluate_intraday_portfolio(funds_bal, quotes_bal)
+        sum_hv = build_intraday_decision_summary(eval_hv, now)
+        self.assertNotIn("021457", {a["fund_code"] for a in sum_hv["actions"]})
+        self.assertIn("虽大跌但桶已超配/高估，按纪律忍住不加", sum_hv["bark_body"])
+
+    def test_tiered_stop_profit_standalone_and_shared_bucket(self) -> None:
+        now = datetime(2026, 12, 25, 14, 35, tzinfo=CST)
+        # total = 10000:
+        # 008163: 5600 / 10000 = 56% vs 50% (+6% 软超配, 正常) -> 持有 + 暂停
+        # 022459: 4400 / 10000 = 44% vs 50% (-6%) -> 建议买入
+        funds_soft = [
+            {
+                "page_id": "p1",
+                "fund_code": "008163",
+                "fund_name": "红利低波50",
+                "asset_layer": "股票层",
+                "role": "A股红利",
+                "shares": 5600.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+            },
+            {
+                "page_id": "p2",
+                "fund_code": "022459",
+                "fund_name": "中证A500",
+                "asset_layer": "股票层",
+                "role": "A股宽基",
+                "shares": 4400.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "低估",
+            },
+        ]
+        ev_soft = {x["fund_code"]: x for x in evaluate_intraday_portfolio(funds_soft, {})}
+        self.assertEqual(ev_soft["008163"]["suggestion"], "持有")
+        self.assertEqual(ev_soft["008163"]["dca_suggestion"], "暂停")
+
+        # +5% 边界即使「低估」也必须暂停定投
+        funds_soft[0]["shares"] = 5500.0
+        funds_soft[0]["valuation_signal"] = "低估"
+        funds_soft[1]["shares"] = 4500.0
+        ev_edge = {x["fund_code"]: x for x in evaluate_intraday_portfolio(funds_soft, {})}
+        self.assertEqual(ev_edge["008163"]["suggestion"], "持有")
+        self.assertEqual(ev_edge["008163"]["dca_suggestion"], "暂停")
+
+        # +6% 且「高估」-> 建议卖出 + 暂停 + FIFO 免罚上限与免责声明
+        funds_soft[0]["shares"] = 5600.0
+        funds_soft[0]["valuation_signal"] = "高估"
+        funds_soft[1]["shares"] = 4400.0
+        ev_hv = evaluate_intraday_portfolio(
+            funds_soft,
+            {},
+            {"008163": {"locked_confirmed_shares": 600.0, "penalty_free_shares": 5000.0}},
+        )
+        ev_hv_map = {x["fund_code"]: x for x in ev_hv}
+        self.assertEqual(ev_hv_map["008163"]["suggestion"], "建议卖出")
+        self.assertEqual(ev_hv_map["008163"]["dca_suggestion"], "暂停")
+        sum_hv = build_intraday_decision_summary(ev_hv, now)
+        sell_action = next(a for a in sum_hv["actions"] if a["type"] == "rebalance_sell")
+        self.assertIn("免罚安全赎回上限 5000.00 份", sell_action["text"])
+        self.assertIn("锁定 600.00 份", sell_action["text"])
+        self.assertIn("基于已入库流水测算，赎回前请核对支付宝费率页", sell_action["text"])
+
+        # >= +8% 硬超配 + 共享桶合并卖出与买单去重
+        shared_funds = [
+            {
+                "page_id": "p-old",
+                "fund_code": "160213",
+                "fund_name": "国泰纳指老",
+                "asset_layer": "股票层",
+                "role": "美股科技",
+                "shares": 3000.0,
+                "target_ratio": 0.0,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+            },
+            {
+                "page_id": "p-new",
+                "fund_code": "022525",
+                "fund_name": "天弘纳指新",
+                "asset_layer": "股票层",
+                "role": "美股科技",
+                "shares": 2800.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "低估",
+            },
+            {
+                "page_id": "p-bond",
+                "fund_code": "000015",
+                "fund_name": "纯债",
+                "asset_layer": "债券层",
+                "role": "债底",
+                "shares": 4200.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+            },
+        ]
+        # 美股科技桶 = 5800/10000 = 58% vs 50% (+8.0% 硬超配)
+        ev_shared = evaluate_intraday_portfolio(
+            shared_funds,
+            {},
+            {
+                "160213": {"locked_confirmed_shares": 0.0, "penalty_free_shares": 3000.0},
+                "022525": {"locked_confirmed_shares": 200.0, "penalty_free_shares": 2600.0},
+            },
+        )
+        ev_sh_map = {x["fund_code"]: x for x in ev_shared}
+        self.assertEqual(ev_sh_map["160213"]["suggestion"], "建议卖出")
+        self.assertEqual(ev_sh_map["022525"]["suggestion"], "建议卖出")
+        self.assertEqual(ev_sh_map["022525"]["dca_suggestion"], "暂停")
+        sum_shared = build_intraday_decision_summary(ev_shared, now)
+        sell_actions = [a for a in sum_shared["actions"] if a["type"] == "rebalance_sell"]
+        self.assertEqual(len(sell_actions), 1)
+        self.assertIn("国泰纳指老", sell_actions[0]["text"])
+        self.assertIn("天弘纳指新", sell_actions[0]["text"])
+
+    def test_satellite_exit_quiet_vs_ring(self) -> None:
+        now = datetime(2026, 12, 25, 14, 35, tzinfo=CST)
+        funds = [
+            {
+                "page_id": "p-core",
+                "fund_code": "022459",
+                "fund_name": "中证A500",
+                "asset_layer": "股票层",
+                "role": "A股宽基",
+                "shares": 9500.0,
+                "target_ratio": 1.0,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+            },
+            {
+                "page_id": "p-sat",
+                "fund_code": "025491",
+                "fund_name": "平安卫星ETF联接C",
+                "asset_layer": "股票层",
+                "role": "卫星清退",
+                "shares": 500.0,
+                "target_ratio": 0.0,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "暂无",
+            },
+        ]
+        # 1) 下跌 -> 静默 passive
+        ev_down = evaluate_intraday_portfolio(
+            funds,
+            {"025491": {"est_nav": 1.0, "est_rate": -0.5}},
+            {"025491": {"locked_confirmed_shares": 0.0, "penalty_free_shares": 500.0}},
+        )
+        s_down = build_intraday_decision_summary(ev_down, now)
+        self.assertFalse(s_down["has_action"])
+        self.assertEqual(s_down["level"], "passive")
+        self.assertEqual(s_down["title"], "【14:35巡检】今日无操作，继续躺平")
+        self.assertIn("卫星清退", s_down["bark_body"])
+
+        # 2) 小涨但仍锁定 -> 静默 passive
+        ev_locked = evaluate_intraday_portfolio(
+            funds,
+            {"025491": {"est_nav": 1.0, "est_rate": 0.4}},
+            {"025491": {"locked_confirmed_shares": 100.0, "penalty_free_shares": 400.0}},
+        )
+        s_locked = build_intraday_decision_summary(ev_locked, now)
+        self.assertFalse(s_locked["has_action"])
+        self.assertEqual(s_locked["level"], "passive")
+
+        # 3) 冲高 >= 阈值（即使仍有锁定）-> 响铃 timeSensitive + 提示免罚上限
+        ev_surge = evaluate_intraday_portfolio(
+            funds,
+            {"025491": {"est_nav": 1.0, "est_rate": 1.8}},
+            {"025491": {"locked_confirmed_shares": 100.0, "penalty_free_shares": 400.0}},
+        )
+        s_surge = build_intraday_decision_summary(ev_surge, now)
+        self.assertTrue(s_surge["has_action"])
+        self.assertEqual(s_surge["level"], "timeSensitive")
+        self.assertIn("400.00 份", s_surge["actions"][0]["text"])
+        self.assertIn("基于已入库流水测算，赎回前请核对支付宝费率页", s_surge["actions"][0]["text"])
+
+        # 4) 全解锁且飘红 (+0.2%) -> 响铃 timeSensitive
+        ev_green = evaluate_intraday_portfolio(
+            funds,
+            {"025491": {"est_nav": 1.0, "est_rate": 0.2}},
+            {"025491": {"locked_confirmed_shares": 0.0, "penalty_free_shares": 500.0}},
+        )
+        s_green = build_intraday_decision_summary(ev_green, now)
+        self.assertTrue(s_green["has_action"])
+        self.assertEqual(s_green["level"], "timeSensitive")
+        self.assertIn("已全解锁且飘红", s_green["actions"][0]["text"])
+
+    def test_build_alert_message_backward_compat_and_context(self) -> None:
+        _, body_plain = build_alert_message(
+            "中证A500", "022459", -1.8, 1.5, 1.05, "2026-12-25 13:30:00", "场内ETF"
+        )
+        self.assertIn("关注是否符合你的分批买入或定投加仓计划", body_plain)
+        self.assertNotIn("桶仓位(预估)", body_plain)
+
+        ctx = {
+            "target_pct": 0.30,
+            "has_target": True,
+            "role": "A股宽基",
+            "bucket_pct": 0.36,
+            "bucket_target_pct": 0.30,
+            "deviation": 0.06,
+            "valuation_signal": "正常",
+            "dca_suggestion": "暂停",
+            "suggestion": "持有",
+            "rebalance_amount": 600.0,
+            "penalty_free_shares": 1000.0,
+            "locked_confirmed_shares": 0.0,
+            "monthly_dca": 2000.0,
+            "net_in_transit_amount": 0.0,
+        }
+        _, body_ctx = build_alert_message(
+            "中证A500", "022459", -1.8, 1.5, 1.05, "2026-12-25 13:30:00", "场内ETF", decision_ctx=ctx
+        )
+        self.assertIn("桶仓位(预估): 36.0% / 目标 30.0% (偏离 +6.0%)", body_ctx)
+        self.assertIn("估值/定投: 正常 | 定投倍率 暂停", body_ctx)
+        self.assertIn("虽大跌但桶已超配/高估，按纪律忍住不加", body_ctx)
+
+    @patch("fund_intraday_alert.requests.get")
+    def test_send_bark_alert_passive_level_and_group(self, mock_get: MagicMock) -> None:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"code": 200, "message": "success"}
+        mock_get.return_value = mock_resp
+
+        with patch("fund_intraday_alert.BARK_URL", "https://bark.example.com/TEST_KEY/Body"):
+            ok = send_bark_alert("【14:35巡检】今日无操作，继续躺平", "正文", level="passive", group="基金截单决策")
+        self.assertTrue(ok)
+        params = mock_get.call_args[1]["params"]
+        self.assertEqual(params["level"], "passive")
+        self.assertEqual(params["group"], "基金截单决策")
+
+    def test_is_decision_window_boundaries_and_force(self) -> None:
+        with patch("fund_intraday_alert.FORCE_DECISION_SUMMARY", False):
+            # 2026-12-25 为周五
+            self.assertFalse(is_decision_window(datetime(2026, 12, 25, 14, 29, tzinfo=CST)))
+            self.assertTrue(is_decision_window(datetime(2026, 12, 25, 14, 30, tzinfo=CST)))
+            self.assertTrue(is_decision_window(datetime(2026, 12, 25, 14, 55, tzinfo=CST)))
+            self.assertFalse(is_decision_window(datetime(2026, 12, 25, 14, 56, tzinfo=CST)))
+            # 2026-12-26 为周六
+            self.assertFalse(is_decision_window(datetime(2026, 12, 26, 14, 35, tzinfo=CST)))
+
+        with patch("fund_intraday_alert.FORCE_DECISION_SUMMARY", True):
+            self.assertTrue(is_decision_window(datetime(2026, 12, 26, 9, 0, tzinfo=CST)))
+
+    @patch("fund_intraday_alert.requests.patch")
+    @patch("fund_intraday_alert.requests.get")
+    def test_sync_notion_intraday_decision_replaces_block_preserves_prefix_and_tail(
+        self, mock_get: MagicMock, mock_patch: MagicMock
+    ) -> None:
+        existing_desc = "\n".join([
+            "🎯 长期投资配置方案：",
+            "⚖️ 配置比例：债券20%，股票80%",
+            MARKET_CALLOUT_MARKER,
+            INTRADAY_DECISION_START,
+            "———————————————————————————",
+            "🎯 午盘截单决策 2026-12-24 14:35：",
+            "• 旧决策内容",
+            INTRADAY_DECISION_END,
+            "———————————————————————————",
+            "📊 市场温度 2026-12-24：",
+            "💹 市盈率PE：沪深300 12.5",
+        ])
+        db_get = MagicMock(status_code=200)
+        db_get.json.return_value = {
+            "description": [{"plain_text": existing_desc}],
+            "parent": {"page_id": "parent-page-1"},
+        }
+        children_get = MagicMock(status_code=200)
+        children_get.json.return_value = {
+            "results": [
+                {
+                    "id": "blk-callout",
+                    "type": "paragraph",
+                    "paragraph": {"rich_text": [{"plain_text": f"策略\n{MARKET_CALLOUT_MARKER}\n旧"}]},
+                }
+            ]
+        }
+        mock_get.side_effect = [db_get, children_get]
+        patch_ok = MagicMock(status_code=200)
+        mock_patch.return_value = patch_ok
+
+        new_block = "\n".join([
+            INTRADAY_DECISION_START,
+            "———————————————————————————",
+            "🎯 午盘截单决策 2026-12-25 14:35：",
+            "• 今日无操作，继续躺平",
+            INTRADAY_DECISION_END,
+        ])
+        with patch("fund_intraday_alert.NOTION_TOKEN", "test-token"):
+            ok = sync_notion_intraday_decision(new_block, "2026-12-25")
+
+        self.assertTrue(ok)
+        # 1) DB patch + 2) parent page paragraph patch（不新增 block/embed）
+        self.assertEqual(mock_patch.call_count, 2)
+        db_content = mock_patch.call_args_list[0][1]["json"]["description"][0]["text"]["content"]
+        self.assertIn("🎯 长期投资配置方案：", db_content)
+        self.assertIn(MARKET_CALLOUT_MARKER, db_content)
+        self.assertEqual(db_content.count(INTRADAY_DECISION_START), 1)
+        self.assertEqual(db_content.count(INTRADAY_DECISION_END), 1)
+        self.assertNotIn("旧决策内容", db_content)
+        self.assertIn("🎯 午盘截单决策 2026-12-25 14:35：", db_content)
+        self.assertIn("📊 市场温度 2026-12-24：", db_content)
+        self.assertLess(db_content.index(INTRADAY_DECISION_END), db_content.index("📊 市场温度 2026-12-24："))
+        self.assertLess(len(db_content), 1850)
+
+        page_url = mock_patch.call_args_list[1][0][0]
+        self.assertTrue(page_url.endswith("/blocks/blk-callout"))
+
+    @patch("fund_intraday_alert.requests.patch")
+    @patch("fund_intraday_alert.requests.get")
+    def test_sync_notion_intraday_decision_truncates_under_1850_and_handles_404_parent(
+        self, mock_get: MagicMock, mock_patch: MagicMock
+    ) -> None:
+        db_get = MagicMock(status_code=200)
+        db_get.json.return_value = {
+            "description": [],
+            "parent": {"page_id": "parent-404"},
+        }
+        children_404 = MagicMock(status_code=404)
+        mock_get.side_effect = [db_get, children_404]
+        mock_patch.return_value = MagicMock(status_code=200)
+
+        huge_lines = [f"• 决策条目 {i} " + ("长文本" * 20) for i in range(40)]
+        huge_block = "\n".join([
+            INTRADAY_DECISION_START,
+            "———————————————————————————",
+            "🎯 午盘截单决策 2026-12-25 14:35：",
+            *huge_lines,
+            INTRADAY_DECISION_END,
+        ])
+        with patch("fund_intraday_alert.NOTION_TOKEN", "test-token"):
+            ok = sync_notion_intraday_decision(huge_block, "2026-12-25")
+
+        self.assertTrue(ok)
+        self.assertEqual(mock_patch.call_count, 1)
+        written = mock_patch.call_args[1]["json"]["description"][0]["text"]["content"]
+        self.assertLess(len(written), 1850)
+        self.assertIn(DEFAULT_STRATEGY_DESCRIPTION.splitlines()[0], written)
+        self.assertIn(INTRADAY_DECISION_START, written)
+        self.assertIn(INTRADAY_DECISION_END, written)
+        self.assertIn("…(已截断)", written)
+
+    @patch("fund_intraday_alert.requests.get")
+    def test_has_today_notion_decision(self, mock_get: MagicMock) -> None:
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "description": [{"plain_text": "🎯 午盘截单决策 2026-12-25 14:35："}]
+        }
+        mock_get.return_value = resp
+        with patch("fund_intraday_alert.NOTION_TOKEN", "test-token"):
+            self.assertTrue(has_today_notion_decision("2026-12-25"))
+            self.assertFalse(has_today_notion_decision("2026-12-26"))
+
+    @patch("fund_intraday_alert.save_state")
+    @patch("fund_intraday_alert.send_bark_alert", return_value=True)
+    @patch("fund_intraday_alert.sync_notion_intraday_decision", return_value=True)
+    @patch("fund_intraday_alert.has_today_notion_decision")
+    @patch("fund_intraday_alert.load_state")
+    @patch("fund_intraday_alert.fetch_recent_trades", return_value=[])
+    @patch("fund_intraday_alert.export_quotes_snapshot")
+    @patch("fund_intraday_alert.fetch_realtime_quotes")
+    @patch("fund_intraday_alert.get_notion_funds")
+    @patch("fund_intraday_alert.is_cn_trade_day", return_value=True)
+    def test_main_decision_summary_once_per_day_dual_guard(
+        self,
+        _mock_day: MagicMock,
+        mock_funds: MagicMock,
+        mock_quotes: MagicMock,
+        _mock_export: MagicMock,
+        _mock_trades: MagicMock,
+        mock_load_state: MagicMock,
+        mock_has_notion: MagicMock,
+        mock_sync: MagicMock,
+        mock_bark: MagicMock,
+        mock_save: MagicMock,
+    ) -> None:
+        fake_now = datetime(2026, 12, 25, 14, 35, tzinfo=CST)
+        mock_funds.return_value = [
+            {
+                "page_id": "p1",
+                "fund_code": "022459",
+                "fund_name": "中证A500",
+                "asset_layer": "股票层",
+                "role": "A股宽基",
+                "shares": 1000.0,
+                "target_ratio": 1.0,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+                "monthly_dca": 1000.0,
+            }
+        ]
+        mock_quotes.return_value = {
+            "022459": {"est_nav": 1.0, "est_rate": 0.2, "gztime": "2026-12-25 14:34:00", "is_domestic_live": True}
+        }
+
+        class FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now
+
+        # 1) 本地状态命中防重 -> 跳过，不查 Notion
+        mock_load_state.return_value = {"decision_summary": {"date": "2026-12-25", "time": "14:35:00", "level": "passive"}}
+        mock_has_notion.return_value = False
+        with patch("fund_intraday_alert.datetime", FrozenDateTime), patch("fund_intraday_alert.FORCE_DECISION_SUMMARY", False):
+            main()
+        mock_has_notion.assert_not_called()
+        mock_sync.assert_not_called()
+        mock_bark.assert_not_called()
+
+        # 2) 冷缓存（无本地状态），Notion 已有当日记录 -> 跳过
+        mock_load_state.return_value = {}
+        mock_has_notion.return_value = True
+        with patch("fund_intraday_alert.datetime", FrozenDateTime), patch("fund_intraday_alert.FORCE_DECISION_SUMMARY", False):
+            main()
+        mock_has_notion.assert_called_once_with("2026-12-25")
+        mock_sync.assert_not_called()
+        mock_bark.assert_not_called()
+
+        # 3) 双层防重均未命中 -> 写入 Notion 并推送 passive Bark，记录状态
+        mock_load_state.return_value = {}
+        mock_has_notion.return_value = False
+        with patch("fund_intraday_alert.datetime", FrozenDateTime), patch("fund_intraday_alert.FORCE_DECISION_SUMMARY", False):
+            main()
+        mock_sync.assert_called_once()
+        mock_bark.assert_called_once()
+        self.assertEqual(mock_bark.call_args[1]["level"], "passive")
+        self.assertEqual(mock_bark.call_args[1]["group"], "基金截单决策")
+        saved_state = mock_save.call_args[0][0]
+        self.assertEqual(saved_state["decision_summary"]["date"], "2026-12-25")
 
 
 if __name__ == "__main__":
