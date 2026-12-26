@@ -7,6 +7,7 @@ import os
 import sys
 import re
 import json
+import math
 import time
 import requests
 from datetime import datetime, date, timezone, timedelta
@@ -23,6 +24,13 @@ PAGES_URL = os.environ.get("PAGES_URL", "https://guoyingwei6.github.io/fund-moni
 # 再平衡触发阈值：实际配比偏离目标超过此值时触发建议
 # 例如 0.05 = 5%（目标30%，实际>35%或<25%时触发）
 REBALANCE_THRESHOLD = float(os.environ.get("REBALANCE_THRESHOLD", "0.05"))
+# 硬超配止盈阈值：偏离目标达到此值时，无论估值如何都触发「建议卖出」
+HARD_OVERWEIGHT_THRESHOLD = float(os.environ.get("HARD_OVERWEIGHT_THRESHOLD", "0.08"))
+
+# Notion 顶部说明区标记（与 fund_intraday_alert.py 保持一致）
+MARKET_CALLOUT_MARKER = "<!-- MARKET_CALLOUT -->"
+INTRADAY_DECISION_START = "<!-- INTRADAY_DECISION -->"
+INTRADAY_DECISION_END = "<!-- /INTRADAY_DECISION -->"
 
 # 是否跳过非 A 股交易日。GitHub Actions 仍按周一至周五唤醒脚本，
 # 这里负责在法定节假日等非交易日直接退出。
@@ -378,6 +386,122 @@ PERCENTILE_LOW = 0.30
 PERCENTILE_HIGH = 0.70
 
 
+def _parse_valid_float(val: Any, positive_only: bool = False) -> float | None:
+    """将输入安全解析为有限浮点数，过滤缺失/非法值。"""
+    if val is None:
+        return None
+    text = str(val).strip()
+    if text in ("", "-", "nan", "NaN", "None", "null"):
+        return None
+    try:
+        num = float(val)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(num):
+        return None
+    if positive_only and num <= 0:
+        return None
+    return num
+
+
+def _normalize_date_str(val: Any) -> str | None:
+    """将日期字段统一规范化为 YYYY-MM-DD 字符串。"""
+    if val is None:
+        return None
+    if hasattr(val, "strftime"):
+        try:
+            return val.strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    text = str(val).strip()
+    if not text or text.lower() in ("nan", "nat", "none"):
+        return None
+    token = text.split()[0].replace("/", "-")
+    if re.fullmatch(r"\d{8}", token):
+        return f"{token[:4]}-{token[4:6]}-{token[6:8]}"
+    try:
+        return date.fromisoformat(token).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def _detect_date_column(columns) -> str | None:
+    """兼容 akshare 接口常见的日期列名。"""
+    col_list = list(columns)
+    for candidate in ("日期", "date", "Date"):
+        if candidate in col_list:
+            return candidate
+    for col in col_list:
+        if str(col).strip().lower() == "date" or "日期" in str(col):
+            return col
+    return None
+
+
+def _extract_history_from_df(
+    df,
+    value_cols: list[str],
+    years: int | None = 5,
+    positive_only: bool = False,
+) -> list[tuple[str, float]]:
+    """从 DataFrame 提取按日期升序排列、去重后的 (YYYY-MM-DD, float) 序列。"""
+    if df is None or df.empty:
+        return []
+    val_col = next((c for c in value_cols if c in df.columns), None)
+    date_col = _detect_date_column(df.columns)
+    if val_col is None or date_col is None:
+        return []
+
+    cutoff = None
+    if years is not None and years > 0:
+        cutoff = (datetime.now(CST).date() - timedelta(days=365 * years)).strftime("%Y-%m-%d")
+
+    by_date: dict[str, float] = {}
+    for _, row in df.iterrows():
+        d_str = _normalize_date_str(row.get(date_col))
+        if not d_str:
+            continue
+        if cutoff is not None and d_str < cutoff:
+            continue
+        num = _parse_valid_float(row.get(val_col), positive_only=positive_only)
+        if num is None:
+            continue
+        by_date[d_str] = num
+
+    return sorted(by_date.items())
+
+
+def fetch_index_pe_history(index_name: str, years: int = 5) -> list[tuple[str, float]]:
+    """获取指数近 years 年 PE(TTM) 序列，按日期升序返回 (YYYY-MM-DD, pe)。"""
+    try:
+        import akshare as ak
+        df = ak.stock_index_pe_lg(symbol=index_name)
+        return _extract_history_from_df(
+            df,
+            ["滚动市盈率", "等权滚动市盈率", "整体法市盈率"],
+            years=years,
+            positive_only=True,
+        )
+    except Exception as e:
+        print(f"  [警告] 获取 {index_name} PE 历史序列失败: {e}")
+    return []
+
+
+def fetch_index_pb_history(index_name: str, years: int = 5) -> list[tuple[str, float]]:
+    """获取指数近 years 年 PB 序列，按日期升序返回 (YYYY-MM-DD, pb)。"""
+    try:
+        import akshare as ak
+        df = ak.stock_index_pb_lg(symbol=index_name)
+        return _extract_history_from_df(
+            df,
+            ["市净率", "等权市净率"],
+            years=years,
+            positive_only=True,
+        )
+    except Exception as e:
+        print(f"  [警告] 获取 {index_name} PB 历史序列失败: {e}")
+    return []
+
+
 def fetch_index_pe(index_name: str) -> float | None:
     """获取指数最新 PE(TTM)"""
     try:
@@ -385,12 +509,20 @@ def fetch_index_pe(index_name: str) -> float | None:
         df = ak.stock_index_pe_lg(symbol=index_name)
         if df.empty:
             return None
+        history = _extract_history_from_df(
+            df,
+            ["滚动市盈率", "等权滚动市盈率", "整体法市盈率"],
+            years=None,
+            positive_only=True,
+        )
+        if history:
+            return round(history[-1][1], 2)
         latest = df.iloc[-1]
         for col in ["滚动市盈率", "等权滚动市盈率", "整体法市盈率"]:
             if col in df.columns:
-                val = latest[col]
-                if val and str(val) not in ("-", "nan", "None"):
-                    return round(float(val), 2)
+                num = _parse_valid_float(latest[col], positive_only=True)
+                if num is not None:
+                    return round(num, 2)
     except Exception as e:
         print(f"  [警告] 获取 {index_name} PE 失败: {e}")
     return None
@@ -403,12 +535,20 @@ def fetch_index_pb(index_name: str) -> float | None:
         df = ak.stock_index_pb_lg(symbol=index_name)
         if df.empty:
             return None
+        history = _extract_history_from_df(
+            df,
+            ["市净率", "等权市净率"],
+            years=None,
+            positive_only=True,
+        )
+        if history:
+            return round(history[-1][1], 2)
         latest = df.iloc[-1]
         for col in ["市净率", "等权市净率"]:
             if col in df.columns:
-                val = latest[col]
-                if val and str(val) not in ("-", "nan", "None"):
-                    return round(float(val), 2)
+                num = _parse_valid_float(latest[col], positive_only=True)
+                if num is not None:
+                    return round(num, 2)
     except Exception as e:
         print(f"  [警告] 获取 {index_name} PB 失败: {e}")
     return None
@@ -422,22 +562,35 @@ def _fetch_bond_zh_us_df(start_date: str):
     return bond_fn(start_date=start_date)
 
 
+def fetch_bond_yield_history(years: int = 5) -> list[tuple[str, float]]:
+    """获取近 years 年10年期中国国债收益率序列（升序 (YYYY-MM-DD, yield_pct)）。"""
+    try:
+        start = (datetime.now(CST).date() - timedelta(days=365 * years)).strftime("%Y%m%d")
+        df = _fetch_bond_zh_us_df(start)
+        return _extract_history_from_df(
+            df,
+            ["中国国债收益率10年"],
+            years=years,
+            positive_only=False,
+        )
+    except Exception as e:
+        print(f"  [警告] 获取国债收益率历史序列失败: {e}")
+    return []
+
+
 def fetch_bond_yield() -> float | None:
     """获取10年期中国国债收益率（%）"""
     try:
-        from datetime import timedelta
         start = (datetime.now(CST).date() - timedelta(days=30)).strftime("%Y%m%d")
         df = _fetch_bond_zh_us_df(start)
-        if df.empty:
-            return None
-        df = df.sort_values("日期", ascending=False)
-        for _, row in df.iterrows():
-            val = row.get("中国国债收益率10年")
-            if val and str(val) not in ("-", "nan", "None"):
-                try:
-                    return round(float(val), 4)
-                except (ValueError, TypeError):
-                    continue
+        history = _extract_history_from_df(
+            df,
+            ["中国国债收益率10年"],
+            years=None,
+            positive_only=False,
+        )
+        if history:
+            return round(history[-1][1], 4)
     except Exception as e:
         print(f"  [警告] 获取国债收益率失败: {e}")
     return None
@@ -449,6 +602,168 @@ def percentile_rank(values: list[float], current: float) -> float | None:
         return None
     below_or_equal = sum(1 for v in clean if v <= current)
     return below_or_equal / len(clean)
+
+
+def percentile_valuation_signal(
+    values: list[float],
+    current: float | None = None,
+    higher_is_cheaper: bool = False,
+    min_samples: int = 60,
+) -> tuple[str, float | None]:
+    """按分位数返回估值信号与分位值 (signal, rank)。样本不足时返回 ("暂无", None)。"""
+    clean = [
+        num for v in (values or [])
+        if (num := _parse_valid_float(v, positive_only=False)) is not None
+    ]
+    if len(clean) < min_samples:
+        return ("暂无", None)
+    curr = clean[-1] if current is None else _parse_valid_float(current, positive_only=False)
+    if curr is None:
+        return ("暂无", None)
+    rank = percentile_rank(clean, curr)
+    if rank is None:
+        return ("暂无", None)
+    if higher_is_cheaper:
+        if rank >= PERCENTILE_HIGH:
+            return ("低估", rank)
+        if rank <= PERCENTILE_LOW:
+            return ("高估", rank)
+        return ("正常", rank)
+    if rank <= PERCENTILE_LOW:
+        return ("低估", rank)
+    if rank >= PERCENTILE_HIGH:
+        return ("高估", rank)
+    return ("正常", rank)
+
+
+def compute_erp_series(
+    pe_history: list[tuple[str, float]],
+    bond_history: list[tuple[str, float]],
+) -> list[tuple[str, float]]:
+    """纯 Python 对齐 PE 与国债收益率日期（前向填充 <= PE 日期的最新国债收益率）计算 ERP 序列。"""
+    sorted_pe = sorted(
+        (d, v) for d, v in (pe_history or []) if d
+    )
+    sorted_bond = sorted(
+        (d, num)
+        for d, v in (bond_history or [])
+        if d and (num := _parse_valid_float(v, positive_only=False)) is not None
+    )
+    if not sorted_pe or not sorted_bond:
+        return []
+
+    erp_series: list[tuple[str, float]] = []
+    j = 0
+    latest_bond: float | None = None
+    for pe_date, raw_pe in sorted_pe:
+        pe_val = _parse_valid_float(raw_pe, positive_only=True)
+        if pe_val is None:
+            continue
+        while j < len(sorted_bond) and sorted_bond[j][0] <= pe_date:
+            latest_bond = sorted_bond[j][1]
+            j += 1
+        if latest_bond is None:
+            continue
+        erp = (1.0 / pe_val) * 100.0 - latest_bond
+        erp_series.append((pe_date, erp))
+    return erp_series
+
+
+def evaluate_ashare_index_temperature(
+    pe_history: list[tuple[str, float]],
+    pb_history: list[tuple[str, float]],
+    bond_history: list[tuple[str, float]],
+    pe_thresholds: dict,
+    pb_thresholds: dict,
+    spread_thresholds: dict = SPREAD_THRESHOLDS,
+    min_samples: int = 60,
+) -> dict:
+    """使用 5 年滚动分位（PE/PB/ERP 三因子投票）评估 A 股指数温度，样本不足时单因子回退固定阈值。"""
+    sorted_pe = sorted(
+        (d, num)
+        for d, v in (pe_history or [])
+        if d and (num := _parse_valid_float(v, positive_only=True)) is not None
+    )
+    sorted_pb = sorted(
+        (d, num)
+        for d, v in (pb_history or [])
+        if d and (num := _parse_valid_float(v, positive_only=True)) is not None
+    )
+    erp_series = compute_erp_series(sorted_pe, bond_history or [])
+
+    pe_vals = [v for _, v in sorted_pe]
+    pb_vals = [v for _, v in sorted_pb]
+    erp_vals = [v for _, v in erp_series]
+
+    pe_latest = pe_vals[-1] if pe_vals else None
+    pb_latest = pb_vals[-1] if pb_vals else None
+    erp_latest = erp_vals[-1] if erp_vals else None
+
+    used_percentile = False
+    used_fallback = False
+
+    pe_sig, pe_pct = percentile_valuation_signal(
+        pe_vals, higher_is_cheaper=False, min_samples=min_samples
+    )
+    if pe_pct is not None:
+        used_percentile = True
+    elif pe_latest is not None:
+        used_fallback = True
+        if pe_latest <= pe_thresholds["low"]:
+            pe_sig = "低估"
+        elif pe_latest >= pe_thresholds["high"]:
+            pe_sig = "高估"
+        else:
+            pe_sig = "正常"
+
+    pb_sig, pb_pct = percentile_valuation_signal(
+        pb_vals, higher_is_cheaper=False, min_samples=min_samples
+    )
+    if pb_pct is not None:
+        used_percentile = True
+    elif pb_latest is not None:
+        used_fallback = True
+        if pb_latest <= pb_thresholds["low"]:
+            pb_sig = "低估"
+        elif pb_latest >= pb_thresholds["high"]:
+            pb_sig = "高估"
+        else:
+            pb_sig = "正常"
+
+    erp_sig, erp_pct = percentile_valuation_signal(
+        erp_vals, higher_is_cheaper=True, min_samples=min_samples
+    )
+    if erp_pct is not None:
+        used_percentile = True
+    elif erp_latest is not None:
+        used_fallback = True
+        if erp_latest >= spread_thresholds["high"]:
+            erp_sig = "低估"
+        elif erp_latest <= spread_thresholds["low"]:
+            erp_sig = "高估"
+        else:
+            erp_sig = "正常"
+
+    if used_percentile and used_fallback:
+        method = "混合"
+    elif used_percentile:
+        method = "5年分位"
+    else:
+        method = "固定阈值回退"
+
+    return {
+        "signal": combine_signals(pe_sig, pb_sig, erp_sig),
+        "pe": round(pe_latest, 2) if pe_latest is not None else None,
+        "pb": round(pb_latest, 2) if pb_latest is not None else None,
+        "erp": round(erp_latest, 2) if erp_latest is not None else None,
+        "pe_pct": pe_pct,
+        "pb_pct": pb_pct,
+        "erp_pct": erp_pct,
+        "pe_sig": pe_sig,
+        "pb_sig": pb_sig,
+        "erp_sig": erp_sig,
+        "method": method,
+    }
 
 
 def signal_from_score(score: int, valid: int) -> str:
@@ -463,33 +778,13 @@ def signal_from_score(score: int, valid: int) -> str:
 
 def fetch_bond_yield_signal() -> str:
     """Use 10Y China government bond yield percentile as bond valuation."""
-    try:
-        from datetime import timedelta
-        start = (datetime.now(CST).date() - timedelta(days=365 * 5)).strftime("%Y%m%d")
-        df = _fetch_bond_zh_us_df(start)
-        if df.empty:
-            return "暂无"
-        df = df.sort_values("日期")
-        vals = []
-        for val in df["中国国债收益率10年"]:
-            if val and str(val) not in ("-", "nan", "None"):
-                try:
-                    vals.append(float(val))
-                except (ValueError, TypeError):
-                    continue
-        if not vals:
-            return "暂无"
-        rank = percentile_rank(vals, vals[-1])
-        if rank is None:
-            return "暂无"
-        if rank >= PERCENTILE_HIGH:
-            return "低估"
-        if rank <= PERCENTILE_LOW:
-            return "高估"
-        return "正常"
-    except Exception as e:
-        print(f"  [警告] 获取债券估值信号失败: {e}")
-    return "暂无"
+    history = fetch_bond_yield_history(years=5)
+    if not history:
+        return "暂无"
+    sig, _ = percentile_valuation_signal(
+        [v for _, v in history], higher_is_cheaper=True, min_samples=1
+    )
+    return sig
 
 
 def trend_signal_from_close(closes: list[float]) -> str:
@@ -612,8 +907,25 @@ def _signal(val: float, low: float, high: float,
     return mid_label
 
 
-def market_overall_signal(pe: float | None, pb: float | None, spread: float | None) -> str:
-    """综合 PE、PB、股债利差给出市场操作建议（基于沪深300）"""
+def market_overall_signal(
+    pe: float | None,
+    pb: float | None,
+    spread: float | None,
+    hs300_signal: str | None = None,
+    erp_sig: str | None = None,
+) -> str:
+    """综合 PE、PB、股债利差（优先使用 5 年分位三因子信号）给出市场操作建议（基于沪深300）"""
+    if hs300_signal and hs300_signal != "暂无":
+        if hs300_signal == "低估":
+            if erp_sig == "低估":
+                return "💡 综合建议：🟢 多项低估，适合加大股票配置"
+            return "💡 综合建议：🟢 偏低估，可适当增加股票"
+        if hs300_signal == "高估":
+            if erp_sig == "高估":
+                return "💡 综合建议：🔴 多项高估，建议减少股票增持债券"
+            return "💡 综合建议：🔴 偏高估，适当降低股票配置"
+        return "💡 综合建议：🟡 估值正常，维持当前配置"
+
     score = 0
     valid = 0
     if pe is not None:
@@ -628,7 +940,13 @@ def market_overall_signal(pe: float | None, pb: float | None, spread: float | No
             score += 1
         elif pb >= HS300_PB_THRESHOLDS["high"]:
             score -= 1
-    if spread is not None:
+    if erp_sig and erp_sig != "暂无":
+        valid += 1
+        if erp_sig == "低估":
+            score += 1
+        elif erp_sig == "高估":
+            score -= 1
+    elif spread is not None:
         valid += 1
         if spread >= SPREAD_THRESHOLDS["high"]:
             score += 1
@@ -684,6 +1002,8 @@ def fund_valuation_signal(
     hsi_signal: str = "暂无",
     nasdaq_signal: str = "暂无",
     sp500_signal: str = "暂无",
+    hs300_signal: str | None = None,
+    a500_signal: str | None = None,
 ) -> str:
     """Map each holding to the closest available valuation signal."""
     name = fund.get("fund_name", "")
@@ -694,8 +1014,12 @@ def fund_valuation_signal(
     if "港股" in name or "恒生" in name:
         return hsi_signal
     if "中证A500" in name or "A500" in name:
+        if a500_signal is not None:
+            return a500_signal
         return valuation_signal(a500_pe, a500_pb, A500_PE_THRESHOLDS, A500_PB_THRESHOLDS)
     if "沪深300" in name or "沪深 300" in name or "红利" in name:
+        if hs300_signal is not None:
+            return hs300_signal
         return valuation_signal(hs300_pe, hs300_pb, HS300_PE_THRESHOLDS, HS300_PB_THRESHOLDS)
     if "标普" in name or "S&P" in name.upper():
         return sp500_signal if sp500_signal != "暂无" else nasdaq_signal
@@ -706,38 +1030,21 @@ def fund_valuation_signal(
 
 def dca_suggestion(valuation: str, deviation: float, target_pct: float, suggestion: str = "持有") -> str:
     """Suggest this period's contribution as a percentage of the base plan."""
-    if target_pct == 0:
+    dev_cmp = round(deviation, 9)
+    if target_pct == 0 or suggestion == "建议卖出" or dev_cmp >= REBALANCE_THRESHOLD:
         return "暂停"
 
-    if suggestion == "建议卖出":
-        return "暂停"
-
-    underweight = deviation <= -REBALANCE_THRESHOLD
-    overweight = deviation >= REBALANCE_THRESHOLD
+    underweight = dev_cmp <= -REBALANCE_THRESHOLD
 
     if valuation == "低估":
-        if underweight:
-            return "200%"
-        if overweight:
-            return "100%"
-        return "150%"
+        return "200%" if underweight else "150%"
     if valuation == "高估":
-        if underweight:
-            return "50%"
-        return "暂停" if overweight else "50%"
+        return "50%"
     if valuation == "正常":
-        if underweight:
-            return "150%"
-        if overweight:
-            return "50%"
-        return "100%"
+        return "150%" if underweight else "100%"
 
     # No direct valuation source: use allocation drift only.
-    if underweight:
-        return "150%"
-    if overweight:
-        return "50%"
-    return "100%"
+    return "150%" if underweight else "100%"
 
 
 def apply_dca_suggestions(
@@ -750,6 +1057,8 @@ def apply_dca_suggestions(
     hsi_signal: str = "暂无",
     nasdaq_signal: str = "暂无",
     sp500_signal: str = "暂无",
+    hs300_signal: str | None = None,
+    a500_signal: str | None = None,
 ) -> list:
     for fund in funds:
         signal = fund_valuation_signal(
@@ -762,6 +1071,8 @@ def apply_dca_suggestions(
             hsi_signal=hsi_signal,
             nasdaq_signal=nasdaq_signal,
             sp500_signal=sp500_signal,
+            hs300_signal=hs300_signal,
+            a500_signal=a500_signal,
         )
         fund["valuation_signal"] = signal
         fund["dca_suggestion"] = dca_suggestion(
@@ -927,6 +1238,114 @@ def sync_parent_page_strategy_callout(content: str) -> None:
         print(f"  [警告] 同步页面正文策略说明与 Embed 看板失败: {e}")
 
 
+def _strip_intraday_decision_blocks(text: str) -> str:
+    """移除文本中的午盘截单决策标记块，避免污染长期策略说明。"""
+    pattern = re.compile(
+        re.escape(INTRADAY_DECISION_START) + r".*?" + re.escape(INTRADAY_DECISION_END),
+        re.DOTALL,
+    )
+    return pattern.sub("", text)
+
+
+def _extract_same_day_intraday_decision(existing_desc: str, today: str) -> str:
+    """提取当日午盘截单决策块；若属于历史日期或缺失则返回空字符串。"""
+    pattern = re.compile(
+        re.escape(INTRADAY_DECISION_START) + r".*?" + re.escape(INTRADAY_DECISION_END),
+        re.DOTALL,
+    )
+    match = pattern.search(existing_desc or "")
+    if not match:
+        return ""
+    block = match.group(0).strip()
+    if f"🎯 午盘截单决策 {today}" in block:
+        return block
+    return ""
+
+
+def _fmt_pct_rank(rank: float | None) -> str:
+    if rank is None:
+        return ""
+    return f"5年{rank * 100:.0f}%分位"
+
+
+def _valuation_badge(
+    sig: str | None,
+    low_label: str = "🟢 低估",
+    mid_label: str = "🟡 正常",
+    high_label: str = "🔴 高估",
+) -> str:
+    if sig == "低估":
+        return low_label
+    if sig == "高估":
+        return high_label
+    if sig == "正常":
+        return mid_label
+    return "⚪ 暂无"
+
+
+def _fit_market_callout_desc(
+    strategy_text: str,
+    market_marker: str,
+    preserved_decision: str,
+    market_line: str,
+    max_len: int = 1900,
+) -> str:
+    """确保写入 Notion 的描述长度不超过 max_len，超限时仅裁剪决策块正文并保留完整标记与市场温度。"""
+    def _assemble(decision_block: str) -> str:
+        body = f"{decision_block}\n{market_line}" if decision_block else market_line
+        return f"{strategy_text}\n{market_marker}\n{body}" if strategy_text else f"{market_marker}\n{body}"
+
+    full_desc = _assemble(preserved_decision)
+    if len(full_desc) <= max_len or not preserved_decision:
+        return full_desc if len(full_desc) <= max_len else full_desc[:max_len]
+
+    lines = preserved_decision.splitlines()
+    start_marker = INTRADAY_DECISION_START
+    end_marker = INTRADAY_DECISION_END
+    inner_lines = [
+        line for line in lines
+        if line.strip() not in (start_marker, end_marker)
+    ]
+    header_idx = next(
+        (i for i, line in enumerate(inner_lines) if line.startswith("🎯 午盘截单决策")),
+        0,
+    )
+    header_line = inner_lines[header_idx] if inner_lines else ""
+    body_lines = [
+        line for i, line in enumerate(inner_lines)
+        if i != header_idx
+    ]
+    trunc_notice = "…(已截断)"
+
+    def _build_decision(kept_body: list[str], hdr: str) -> str:
+        parts = [start_marker]
+        if hdr:
+            parts.append(hdr)
+        parts.extend(kept_body)
+        parts.append(trunc_notice)
+        parts.append(end_marker)
+        return "\n".join(parts)
+
+    kept: list[str] = []
+    for line in body_lines:
+        candidate = _assemble(_build_decision(kept + [line], header_line))
+        if len(candidate) <= max_len:
+            kept.append(line)
+        else:
+            break
+
+    result = _assemble(_build_decision(kept, header_line))
+    if len(result) <= max_len:
+        return result
+
+    # 极端兜底：连表头都超出预算时裁剪表头字符，仍保证起止标记与 market_line 完整
+    base_len = len(_assemble(_build_decision([], "")))
+    avail = max(0, max_len - base_len - 1)
+    trimmed_hdr = header_line[:avail]
+    result = _assemble(_build_decision([], trimmed_hdr))
+    return result if len(result) <= max_len else _assemble("")[:max_len]
+
+
 def update_market_callout(
     hs300_pe,
     hs300_pb,
@@ -939,48 +1358,135 @@ def update_market_callout(
     hsi_trend_signal="暂无",
     hsi_signal="暂无",
     nasdaq_signal="暂无",
+    hs300_temp: dict | None = None,
+    a500_temp: dict | None = None,
 ):
-    """将市场温度追加到数据库描述区（标题下方，表格上方）"""
+    """将市场温度追加到数据库描述区（标题下方，表格上方），并保留当日午盘截单决策块。"""
     today = datetime.now(CST).date().strftime("%Y-%m-%d")
 
     market_lines = []
     asset_lines = []
-    # PE 行：两个指数放一行，各自带阈值
+
+    # PE 行：优先显示 5 年分位三因子信号与分位值
     pe_parts = []
-    if hs300_pe:
-        pe_parts.append(f"沪深300 {hs300_pe} {_signal(hs300_pe, HS300_PE_THRESHOLDS['low'], HS300_PE_THRESHOLDS['high'])}")
-    if a500_pe:
-        pe_parts.append(f"中证A500参考(中证500) {a500_pe} {_signal(a500_pe, A500_PE_THRESHOLDS['low'], A500_PE_THRESHOLDS['high'])}")
+    if hs300_pe is not None:
+        hs_pe_sig = hs300_temp.get("pe_sig") if hs300_temp else None
+        if hs_pe_sig and hs_pe_sig != "暂无":
+            badge = _valuation_badge(hs_pe_sig)
+        else:
+            badge = _signal(hs300_pe, HS300_PE_THRESHOLDS["low"], HS300_PE_THRESHOLDS["high"])
+        pct_note = _fmt_pct_rank(hs300_temp.get("pe_pct") if hs300_temp else None)
+        pe_parts.append(f"沪深300 {hs300_pe} {badge}{f'({pct_note})' if pct_note else ''}")
+    if a500_pe is not None:
+        a5_pe_sig = a500_temp.get("pe_sig") if a500_temp else None
+        if a5_pe_sig and a5_pe_sig != "暂无":
+            badge = _valuation_badge(a5_pe_sig)
+        else:
+            badge = _signal(a500_pe, A500_PE_THRESHOLDS["low"], A500_PE_THRESHOLDS["high"])
+        pct_note = _fmt_pct_rank(a500_temp.get("pe_pct") if a500_temp else None)
+        pe_parts.append(f"中证A500参考(中证500) {a500_pe} {badge}{f'({pct_note})' if pct_note else ''}")
     if pe_parts:
         market_lines.append("💹 市盈率PE：" + " | ".join(pe_parts))
-    # PB 行：两个指数放一行，各自带阈值
+
+    # PB 行
     pb_parts = []
-    if hs300_pb:
-        pb_parts.append(f"沪深300 {hs300_pb} {_signal(hs300_pb, HS300_PB_THRESHOLDS['low'], HS300_PB_THRESHOLDS['high'])}")
-    if a500_pb:
-        pb_parts.append(f"中证A500参考(中证500) {a500_pb} {_signal(a500_pb, A500_PB_THRESHOLDS['low'], A500_PB_THRESHOLDS['high'])}")
+    if hs300_pb is not None:
+        hs_pb_sig = hs300_temp.get("pb_sig") if hs300_temp else None
+        if hs_pb_sig and hs_pb_sig != "暂无":
+            badge = _valuation_badge(hs_pb_sig)
+        else:
+            badge = _signal(hs300_pb, HS300_PB_THRESHOLDS["low"], HS300_PB_THRESHOLDS["high"])
+        pct_note = _fmt_pct_rank(hs300_temp.get("pb_pct") if hs300_temp else None)
+        pb_parts.append(f"沪深300 {hs300_pb} {badge}{f'({pct_note})' if pct_note else ''}")
+    if a500_pb is not None:
+        a5_pb_sig = a500_temp.get("pb_sig") if a500_temp else None
+        if a5_pb_sig and a5_pb_sig != "暂无":
+            badge = _valuation_badge(a5_pb_sig)
+        else:
+            badge = _signal(a500_pb, A500_PB_THRESHOLDS["low"], A500_PB_THRESHOLDS["high"])
+        pct_note = _fmt_pct_rank(a500_temp.get("pb_pct") if a500_temp else None)
+        pb_parts.append(f"中证A500参考(中证500) {a500_pb} {badge}{f'({pct_note})' if pct_note else ''}")
     if pb_parts:
         market_lines.append("🏛 市净率PB：" + " | ".join(pb_parts))
-    # 股债利差
+
+    # 股债利差 ERP 行（沪深300 + 中证500参考）
     spread = None
-    if hs300_pe and bond_yield:
+    if hs300_temp and hs300_temp.get("erp") is not None:
+        spread = hs300_temp["erp"]
+    elif hs300_pe and bond_yield is not None:
         spread = round((1 / hs300_pe) * 100 - bond_yield, 2)
-        sig = _signal(spread, SPREAD_THRESHOLDS["low"], SPREAD_THRESHOLDS["high"],
-                      low_label="🔴 股票偏贵", mid_label="🟡 正常", high_label="🟢 股票便宜")
-        market_lines.append(f"📉 股债利差：{spread}%  {sig}")
-    # 综合建议
-    market_lines.append(market_overall_signal(hs300_pe, hs300_pb, spread))
+
+    erp_parts = []
+    hs300_erp_sig = hs300_temp.get("erp_sig") if hs300_temp else None
+    if spread is not None:
+        if hs300_erp_sig and hs300_erp_sig != "暂无":
+            sig = _valuation_badge(
+                hs300_erp_sig,
+                low_label="🟢 股票便宜",
+                mid_label="🟡 正常",
+                high_label="🔴 股票偏贵",
+            )
+        else:
+            sig = _signal(
+                spread,
+                SPREAD_THRESHOLDS["low"],
+                SPREAD_THRESHOLDS["high"],
+                low_label="🔴 股票偏贵",
+                mid_label="🟡 正常",
+                high_label="🟢 股票便宜",
+            )
+        pct_note = _fmt_pct_rank(hs300_temp.get("erp_pct") if hs300_temp else None)
+        erp_parts.append(f"沪深300 {spread}% {sig}{f'({pct_note})' if pct_note else ''}")
+    if a500_temp and a500_temp.get("erp") is not None:
+        a5_erp = a500_temp["erp"]
+        a5_erp_sig = a500_temp.get("erp_sig")
+        if a5_erp_sig and a5_erp_sig != "暂无":
+            a5_sig_label = _valuation_badge(
+                a5_erp_sig,
+                low_label="🟢 股票便宜",
+                mid_label="🟡 正常",
+                high_label="🔴 股票偏贵",
+            )
+        else:
+            a5_sig_label = _signal(
+                a5_erp,
+                SPREAD_THRESHOLDS["low"],
+                SPREAD_THRESHOLDS["high"],
+                low_label="🔴 股票偏贵",
+                mid_label="🟡 正常",
+                high_label="🟢 股票便宜",
+            )
+        pct_note = _fmt_pct_rank(a500_temp.get("erp_pct"))
+        erp_parts.append(f"中证500参考 {a5_erp}% {a5_sig_label}{f'({pct_note})' if pct_note else ''}")
+    if erp_parts:
+        market_lines.append("📉 股债利差ERP：" + " | ".join(erp_parts))
+
+    # 综合建议（优先使用 3 因子温度信号）
+    hs300_overall_sig = hs300_temp.get("signal") if hs300_temp else None
+    market_lines.append(
+        market_overall_signal(
+            hs300_pe,
+            hs300_pb,
+            spread,
+            hs300_signal=hs300_overall_sig,
+            erp_sig=hs300_erp_sig,
+        )
+    )
 
     asset_lines.append(f"🏦 债券温度：10年国债收益率分位 {bond_signal}")
     asset_lines.append(f"🇭🇰 港股温度：恒生股息率 {hsi_dividend_signal} | 250日线 {hsi_trend_signal} | 综合 {hsi_signal}")
-    asset_lines.append(f"🇨🇳 中证温度：中证500 PE/PB参考 {a500_signal}")
+    if a500_temp and a500_temp.get("method"):
+        asset_lines.append(f"🇨🇳 中证温度：中证500 3因子参考 {a500_signal}（{a500_temp['method']}）")
+    else:
+        asset_lines.append(f"🇨🇳 中证温度：中证500 PE/PB参考 {a500_signal}")
     asset_lines.append(f"🇺🇸 纳指温度：250日线/回撤 {nasdaq_signal}")
 
     market_text = "\n".join(market_lines) if market_lines else "估值数据暂时不可用"
     asset_text = "\n".join(asset_lines)
-    market_line = f"———————————————————————————\n📊 市场温度 {today}：\n{market_text}\n———————————————————————————\n{asset_text}"
+    method_tag = f"（{hs300_temp['method']}）" if hs300_temp and hs300_temp.get("method") else ""
+    market_line = f"———————————————————————————\n📊 市场温度 {today}{method_tag}：\n{market_text}\n———————————————————————————\n{asset_text}"
 
-    # 读取现有描述，去掉上次写的市场温度行，保留其余内容
+    # 读取现有描述，去掉上次写的市场温度行；若存在当日午盘截单决策块则原样保留
     db_resp = requests.get(
         f"https://api.notion.com/v1/databases/{NOTION_DATABASE_ID}",
         headers=NOTION_HEADERS, timeout=10
@@ -991,6 +1497,9 @@ def update_market_callout(
             b.get("plain_text", "") for b in db_resp.json().get("description", [])
         )
 
+    preserved_decision = _extract_same_day_intraday_decision(existing_desc, today)
+    cleaned_desc = _strip_intraday_decision_blocks(existing_desc)
+
     skip_keywords = ("📊 市场温度", "市场温度", "🏦 沪深300", "📈 中证A500", "📈 中证500",
                      "📉 股债利差", "股债利差", "💡 综合建议", "综合建议",
                      "🏦 债券温度", "债券温度", "🇭🇰 港股温度", "港股温度",
@@ -999,24 +1508,28 @@ def update_market_callout(
                      "沪深300 PE", "中证A500 PE", "———", "市盈率PE", "市净率PB",
                      "💹 市盈率PE", "🏛 市净率PB")
     strategy_lines = [
-        l for l in existing_desc.splitlines()
+        l for l in cleaned_desc.splitlines()
         if not any(l.startswith(k) for k in skip_keywords)
     ]
     strategy_text = "\n".join(strategy_lines).strip()
     if not strategy_text or "长期投资配置方案" not in strategy_text:
         strategy_text = DEFAULT_STRATEGY_DESCRIPTION
-    market_marker = "<!-- MARKET_CALLOUT -->"
-    if market_marker in existing_desc:
-        prefix, _ = existing_desc.split(market_marker, 1)
+    market_marker = MARKET_CALLOUT_MARKER
+    if market_marker in cleaned_desc:
+        prefix, _ = cleaned_desc.split(market_marker, 1)
         strategy_text = prefix.rstrip().replace("债券40%，股票60%", "债券20%，股票80%")
-        if PAGES_URL and "盘中估值看板" not in strategy_text and PAGES_URL not in strategy_text:
-            strategy_text = f"{strategy_text}\n🔗 盘中估值看板：{PAGES_URL}".strip()
-        new_desc = f"{strategy_text}\n{market_marker}\n{market_line}"
     else:
         strategy_text = strategy_text.replace("债券40%，股票60%", "债券20%，股票80%")
-        if PAGES_URL and "盘中估值看板" not in strategy_text and PAGES_URL not in strategy_text:
-            strategy_text = f"{strategy_text}\n🔗 盘中估值看板：{PAGES_URL}".strip()
-        new_desc = f"{strategy_text}\n{market_marker}\n{market_line}" if strategy_text else f"{market_marker}\n{market_line}"
+    if PAGES_URL and "盘中估值看板" not in strategy_text and PAGES_URL not in strategy_text:
+        strategy_text = f"{strategy_text}\n🔗 盘中估值看板：{PAGES_URL}".strip()
+
+    new_desc = _fit_market_callout_desc(
+        strategy_text,
+        market_marker,
+        preserved_decision,
+        market_line,
+        max_len=1900,
+    )
 
     resp = requests.patch(
         f"https://api.notion.com/v1/databases/{NOTION_DATABASE_ID}",
@@ -1035,15 +1548,17 @@ def update_market_callout(
 
 def calculate_rebalancing(funds: list, total_value: float) -> list:
     """
-    计算每只基金的再平衡建议。
+    计算每只基金的再平衡建议（统一分层止盈口径）。
 
     支持三种口径：
       1. 同一「功能定位」多基金合并桶（如存量限购 + 增量新通道同属「美股科技」且目标占比之和 > 0）：
-         按合计市值统一考核 ±REBALANCE_THRESHOLD 偏离，避免存量冻结基金误报或重复计算。
+         按合计市值统一考核偏离；偏离 < -5% 建议买入，
+         偏离 >= +8% 或 (偏离 > +5% 且桶代表估值信号为「高估」) 时建议卖出，
+         +5% ~ +8% 且非「高估」保持「持有」（软超配仅暂停定投、不赎回）。
       2. 独立基金且显式填写目标占比为 0%（如「卫星清退」旧基）：
-         按只出不进纳管，超阈值标记「建议卖出」并给出全部市值。
+         按只出不进纳管，有持仓即标记「建议卖出」（其它 0% 目标按 >5% 触发）。
       3. 独立常规基金 / 未填写目标占比：
-         与原有口径一致（未填为「待确认」，常规按 |实际占比 - 目标占比| > 阈值判断）。
+         未填为「待确认」，常规按上述统一分层止盈口径判断。
     """
     excluded_bucket_roles = {"卫星清退", "待清退", "观察"}
     role_groups: dict[str, list[int]] = {}
@@ -1072,10 +1587,28 @@ def calculate_rebalancing(funds: list, total_value: float) -> list:
             group_value = sum(funds[i].get("current_value", 0) for i in indices)
             group_pct = group_value / total_value if total_value > 0 else 0
             group_deviation = group_pct - group_target_pct
+            group_dev_cmp = round(group_deviation, 9)
             group_diff_amount = group_value - (group_target_pct * total_value)
 
+            active_signals = [
+                funds[i].get("valuation_signal", "")
+                for i in indices
+                if funds[i].get("target_pct", 0) > 0 and funds[i].get("valuation_signal", "")
+            ]
+            if "高估" in active_signals:
+                bucket_val = "高估"
+            elif active_signals:
+                bucket_val = active_signals[0]
+            else:
+                bucket_val = fund.get("valuation_signal", "")
+
+            should_sell = (
+                group_dev_cmp >= HARD_OVERWEIGHT_THRESHOLD
+                or (group_dev_cmp > REBALANCE_THRESHOLD and bucket_val == "高估")
+            )
+
             if target_pct == 0:
-                if group_deviation > REBALANCE_THRESHOLD and group_value > 0 and current_value > 0:
+                if should_sell and group_value > 0 and current_value > 0:
                     share = current_value / group_value
                     suggestion = "建议卖出"
                     rebalance_amount = group_diff_amount * share
@@ -1088,12 +1621,12 @@ def calculate_rebalancing(funds: list, total_value: float) -> list:
                 weight = target_pct / group_target_pct
                 rebalance_amount = group_diff_amount * weight
                 deviation = group_deviation
-                if abs(group_deviation) <= REBALANCE_THRESHOLD:
-                    suggestion = "持有"
-                elif group_deviation > REBALANCE_THRESHOLD:
+                if group_dev_cmp < -REBALANCE_THRESHOLD:
+                    suggestion = "建议买入"
+                elif should_sell:
                     suggestion = "建议卖出" if current_value > 0 else "持有"
                 else:
-                    suggestion = "建议买入"
+                    suggestion = "持有"
         elif not has_target:
             deviation = current_pct - target_pct
             suggestion = "待确认"
@@ -1105,16 +1638,21 @@ def calculate_rebalancing(funds: list, total_value: float) -> list:
             if role in {"卫星清退", "待清退"}:
                 suggestion = "建议卖出" if current_value > 0 else "持有"
             else:
-                suggestion = "建议卖出" if current_pct > REBALANCE_THRESHOLD else "持有"
+                suggestion = "建议卖出" if round(current_pct, 9) > REBALANCE_THRESHOLD else "持有"
         else:
             deviation = current_pct - target_pct  # 正值=超配，负值=低配
+            dev_cmp = round(deviation, 9)
             rebalance_amount = deviation * total_value
-            if abs(deviation) <= REBALANCE_THRESHOLD:
-                suggestion = "持有"
-            elif deviation > 0:
-                suggestion = "建议卖出"
-            else:
+            val_sig = fund.get("valuation_signal", "")
+            if dev_cmp < -REBALANCE_THRESHOLD:
                 suggestion = "建议买入"
+            elif (
+                dev_cmp >= HARD_OVERWEIGHT_THRESHOLD
+                or (dev_cmp > REBALANCE_THRESHOLD and val_sig == "高估")
+            ):
+                suggestion = "建议卖出" if current_value > 0 else "持有"
+            else:
+                suggestion = "持有"
 
         result.append({
             **fund,
@@ -1296,18 +1834,39 @@ def main():
     total_value = sum(f["current_value"] for f in funds)
     total_daily_pnl = sum(f["daily_pnl"] for f in funds)
 
-    # 3. 计算再平衡建议
-    funds = calculate_rebalancing(funds, total_value)
-
-    # 4. 获取指数估值，生成每只基金的定投建议
+    # 3. 获取指数估值（零额外 HTTP：一次拉取近 5 年序列并派生 10Y 国债收益率、分位与 ERP）
     print("正在获取指数估值...")
-    hs300_pe = fetch_index_pe("沪深300")
-    hs300_pb = fetch_index_pb("沪深300")
-    a500_pe = fetch_index_pe("中证500")     # 中证A500 暂用中证500 PE/PB 作参考
-    a500_pb = fetch_index_pb("中证500")
-    a500_signal = valuation_signal(a500_pe, a500_pb, A500_PE_THRESHOLDS, A500_PB_THRESHOLDS)
-    bond_yield = fetch_bond_yield()
-    bond_signal = fetch_bond_yield_signal()
+    hs300_pe_history = fetch_index_pe_history("沪深300", years=5)
+    hs300_pb_history = fetch_index_pb_history("沪深300", years=5)
+    a500_pe_history = fetch_index_pe_history("中证500", years=5)  # 中证A500 暂用中证500 PE/PB/ERP 作参考
+    a500_pb_history = fetch_index_pb_history("中证500", years=5)
+    bond_history = fetch_bond_yield_history(years=5)
+
+    bond_yield = round(bond_history[-1][1], 4) if bond_history else None
+    bond_signal, _ = percentile_valuation_signal(
+        [v for _, v in bond_history], higher_is_cheaper=True
+    )
+    hs300_temp = evaluate_ashare_index_temperature(
+        hs300_pe_history,
+        hs300_pb_history,
+        bond_history,
+        HS300_PE_THRESHOLDS,
+        HS300_PB_THRESHOLDS,
+    )
+    a500_temp = evaluate_ashare_index_temperature(
+        a500_pe_history,
+        a500_pb_history,
+        bond_history,
+        A500_PE_THRESHOLDS,
+        A500_PB_THRESHOLDS,
+    )
+    hs300_pe = hs300_temp["pe"]
+    hs300_pb = hs300_temp["pb"]
+    hs300_signal = hs300_temp["signal"]
+    a500_pe = a500_temp["pe"]
+    a500_pb = a500_temp["pb"]
+    a500_signal = a500_temp["signal"]
+
     hsi_dividend_signal = fetch_hsi_dividend_signal()
     hsi_trend_signal = fetch_hsi_trend_signal()
     hsi_signal = combine_signals(hsi_dividend_signal, hsi_trend_signal)
@@ -1317,6 +1876,25 @@ def main():
         for f in funds
     )
     sp500_signal = fetch_sp500_trend_signal() if has_sp500 else "暂无"
+
+    # 先挂载每只基金的估值信号，再执行统一分层止盈口径的再平衡判断
+    for fund in funds:
+        fund["valuation_signal"] = fund_valuation_signal(
+            fund,
+            hs300_pe,
+            hs300_pb,
+            a500_pe,
+            a500_pb,
+            bond_signal=bond_signal,
+            hsi_signal=hsi_signal,
+            nasdaq_signal=nasdaq_signal,
+            sp500_signal=sp500_signal,
+            hs300_signal=hs300_signal,
+            a500_signal=a500_signal,
+        )
+
+    # 4. 计算再平衡建议并生成每只基金的定投建议
+    funds = calculate_rebalancing(funds, total_value)
     funds = apply_dca_suggestions(
         funds,
         hs300_pe,
@@ -1327,6 +1905,8 @@ def main():
         hsi_signal=hsi_signal,
         nasdaq_signal=nasdaq_signal,
         sp500_signal=sp500_signal,
+        hs300_signal=hs300_signal,
+        a500_signal=a500_signal,
     )
 
     # 5. 更新 Notion
@@ -1352,7 +1932,7 @@ def main():
         print(f"  [{status}] {fund['fund_name']} ({fund['fund_code']})")
         time.sleep(0.3)
 
-    # 6. 更新市场温度 callout
+    # 6. 更新市场温度 callout（保留当日午盘截单决策块）
     update_market_callout(
         hs300_pe,
         hs300_pb,
@@ -1365,6 +1945,8 @@ def main():
         hsi_trend_signal=hsi_trend_signal,
         hsi_signal=hsi_signal,
         nasdaq_signal=nasdaq_signal,
+        hs300_temp=hs300_temp,
+        a500_temp=a500_temp,
     )
 
     # 7. 打印汇总

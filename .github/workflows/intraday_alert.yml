@@ -17,6 +17,11 @@ on:
         required: false
         default: false
         type: boolean
+      force_decision_summary:
+        description: "强制生成并推送14:35截单前决策汇总（忽略14:30-14:55时间窗与当日防重）"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: fund-intraday-alert
@@ -53,10 +58,15 @@ jobs:
       - name: 执行盘中监控与 Bark 推送检测
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_DATABASE_ID: "25bf49a100364b528fcf8c84077c338a"
+          NOTION_TRADES_DATABASE_ID: "b7a9b06a-b7db-43f0-b825-aa8e61af1285"
           BARK_URL: ${{ secrets.BARK_URL }}
           STOCK_ALERT_THRESHOLD: "1.5"
           BOND_ALERT_THRESHOLD: "0.5"
           QDII_ALERT_THRESHOLD: "2.0"
+          REBALANCE_THRESHOLD: "0.05"
+          HARD_OVERWEIGHT_THRESHOLD: "0.08"
           TEST_NOTIFICATION: ${{ inputs.test_notification || 'false' }}
           FORCE_CHECK: ${{ inputs.force_check || 'false' }}
+          FORCE_DECISION_SUMMARY: ${{ inputs.force_decision_summary || 'false' }}
         run: python fund_intraday_alert.py
