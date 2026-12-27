@@ -269,6 +269,8 @@ def ensure_notion_schema() -> None:
                 ]
             }
         }
+    if "单日限额" not in props:
+        additions["单日限额"] = {"number": {"format": "number"}}
 
     if additions:
         patch = requests.patch(
@@ -1239,27 +1241,70 @@ def sync_parent_page_strategy_callout(content: str) -> None:
 
 
 def _strip_intraday_decision_blocks(text: str) -> str:
-    """移除文本中的午盘截单决策标记块，避免污染长期策略说明。"""
+    """移除文本中的午盘截单决策区块（兼容旧版注释标记与新版分隔线区块），避免污染长期策略说明。"""
     pattern = re.compile(
-        re.escape(INTRADAY_DECISION_START) + r".*?" + re.escape(INTRADAY_DECISION_END),
+        re.escape(INTRADAY_DECISION_START) + r".*?" + re.escape(INTRADAY_DECISION_END) + r"\n?",
         re.DOTALL,
     )
-    return pattern.sub("", text)
+    cleaned = pattern.sub("", text or "")
+    lines = cleaned.splitlines()
+    kept: list[str] = []
+    skipping = False
+    for line in lines:
+        stripped = line.strip()
+        if not skipping and stripped.startswith("🎯 午盘截单决策"):
+            # 若上一行是紧贴决策标题的分隔线，一并移除
+            if kept and kept[-1].strip().startswith("———"):
+                kept.pop()
+            skipping = True
+            continue
+        if skipping:
+            if stripped.startswith("———") or stripped.startswith("📊 市场温度") or stripped == MARKET_CALLOUT_MARKER:
+                skipping = False
+                kept.append(line)
+            continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def _extract_same_day_intraday_decision(existing_desc: str, today: str) -> str:
-    """提取当日午盘截单决策块；若属于历史日期或缺失则返回空字符串。"""
+    """提取当日午盘截单决策块（去除外露 HTML 注释标记）；若属于历史日期或缺失则返回空字符串。"""
+    text = existing_desc or ""
     pattern = re.compile(
         re.escape(INTRADAY_DECISION_START) + r".*?" + re.escape(INTRADAY_DECISION_END),
         re.DOTALL,
     )
-    match = pattern.search(existing_desc or "")
-    if not match:
+    match = pattern.search(text)
+    if match:
+        raw_lines = [
+            line for line in match.group(0).splitlines()
+            if line.strip() not in (INTRADAY_DECISION_START, INTRADAY_DECISION_END)
+        ]
+        block = "\n".join(raw_lines).strip()
+        if f"🎯 午盘截单决策 {today}" in block:
+            if not block.startswith("———"):
+                block = f"———————————————————————————\n{block}"
+            return block
         return ""
-    block = match.group(0).strip()
-    if f"🎯 午盘截单决策 {today}" in block:
-        return block
-    return ""
+
+    # 兼容新版无 HTML 注释标记的分隔线区块
+    lines = text.splitlines()
+    start_idx = next(
+        (i for i, line in enumerate(lines) if line.strip().startswith(f"🎯 午盘截单决策 {today}")),
+        None,
+    )
+    if start_idx is None:
+        return ""
+    end_idx = len(lines)
+    for i in range(start_idx + 1, len(lines)):
+        stripped = lines[i].strip()
+        if stripped.startswith("———") or stripped.startswith("📊 市场温度"):
+            end_idx = i
+            break
+    body = [line for line in lines[start_idx:end_idx] if line.strip()]
+    if not body:
+        return ""
+    return "———————————————————————————\n" + "\n".join(body)
 
 
 def _fmt_pct_rank(rank: float | None) -> str:
@@ -1290,7 +1335,7 @@ def _fit_market_callout_desc(
     market_line: str,
     max_len: int = 1900,
 ) -> str:
-    """确保写入 Notion 的描述长度不超过 max_len，超限时仅裁剪决策块正文并保留完整标记与市场温度。"""
+    """确保写入 Notion 的描述长度不超过 max_len，超限时仅裁剪决策块正文并保留完整市场温度。"""
     def _assemble(decision_block: str) -> str:
         body = f"{decision_block}\n{market_line}" if decision_block else market_line
         return f"{strategy_text}\n{market_marker}\n{body}" if strategy_text else f"{market_marker}\n{body}"
@@ -1299,31 +1344,28 @@ def _fit_market_callout_desc(
     if len(full_desc) <= max_len or not preserved_decision:
         return full_desc if len(full_desc) <= max_len else full_desc[:max_len]
 
-    lines = preserved_decision.splitlines()
-    start_marker = INTRADAY_DECISION_START
-    end_marker = INTRADAY_DECISION_END
     inner_lines = [
-        line for line in lines
-        if line.strip() not in (start_marker, end_marker)
+        line for line in preserved_decision.splitlines()
+        if line.strip() not in (INTRADAY_DECISION_START, INTRADAY_DECISION_END)
     ]
     header_idx = next(
-        (i for i, line in enumerate(inner_lines) if line.startswith("🎯 午盘截单决策")),
+        (i for i, line in enumerate(inner_lines) if line.strip().startswith("🎯 午盘截单决策")),
         0,
     )
+    divider_line = "———————————————————————————"
     header_line = inner_lines[header_idx] if inner_lines else ""
     body_lines = [
         line for i, line in enumerate(inner_lines)
-        if i != header_idx
+        if i != header_idx and not line.strip().startswith("———")
     ]
     trunc_notice = "…(已截断)"
 
     def _build_decision(kept_body: list[str], hdr: str) -> str:
-        parts = [start_marker]
+        parts = [divider_line]
         if hdr:
             parts.append(hdr)
         parts.extend(kept_body)
         parts.append(trunc_notice)
-        parts.append(end_marker)
         return "\n".join(parts)
 
     kept: list[str] = []
@@ -1338,7 +1380,7 @@ def _fit_market_callout_desc(
     if len(result) <= max_len:
         return result
 
-    # 极端兜底：连表头都超出预算时裁剪表头字符，仍保证起止标记与 market_line 完整
+    # 极端兜底：连表头都超出预算时裁剪表头字符，仍保证市场温度完整
     base_len = len(_assemble(_build_decision([], "")))
     avail = max(0, max_len - base_len - 1)
     trimmed_hdr = header_line[:avail]

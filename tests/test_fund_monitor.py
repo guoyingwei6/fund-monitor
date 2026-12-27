@@ -806,13 +806,47 @@ class FundMonitorTest(unittest.TestCase):
             hs300_temp=hs300_temp, a500_temp=a500_temp,
         )
         desc_same = mock_patch.call_args.kwargs["json"]["description"][0]["text"]["content"]
-        self.assertIn(same_day_block, desc_same)
+        self.assertNotIn("<!-- INTRADAY_DECISION -->", desc_same)
+        self.assertNotIn("<!-- /INTRADAY_DECISION -->", desc_same)
+        self.assertIn(f"🎯 午盘截单决策 {today}", desc_same)
+        self.assertIn("- 示例基金：维持持有", desc_same)
         idx_marker = desc_same.index("<!-- MARKET_CALLOUT -->")
-        idx_decision = desc_same.index(same_day_block)
+        idx_decision = desc_same.index(f"🎯 午盘截单决策 {today}")
         idx_temp = desc_same.index(f"📊 市场温度 {today}")
         self.assertTrue(idx_marker < idx_decision < idx_temp)
         self.assertLess(len(desc_same), 1900)
         mock_sync.assert_called_once_with(desc_same)
+
+        # 3. 新版无 HTML 注释标记的当日决策块也应精确保留
+        mock_patch.reset_mock()
+        mock_sync.reset_mock()
+        clean_same_day_block = (
+            "———————————————————————————\n"
+            f"🎯 午盘截单决策 {today} 14:35：\n"
+            "🟢 买｜天弘纳指100D (022525)｜¥100 (限额)"
+        )
+        get_resp.json.return_value = {
+            "description": [
+                {
+                    "plain_text": (
+                        "🎯 长期投资配置方案：\n"
+                        "<!-- MARKET_CALLOUT -->\n"
+                        f"{clean_same_day_block}\n"
+                        "———————————————————————————\n"
+                        f"📊 市场温度 {today}：\n旧内容"
+                    )
+                }
+            ]
+        }
+        update_market_callout(
+            12.1, 1.25, 23.4, 1.9, 2.41,
+            bond_signal="高估", a500_signal="正常",
+            hs300_temp=hs300_temp, a500_temp=a500_temp,
+        )
+        desc_clean = mock_patch.call_args.kwargs["json"]["description"][0]["text"]["content"]
+        self.assertNotIn("INTRADAY_DECISION", desc_clean)
+        self.assertIn("天弘纳指100D (022525)｜¥100 (限额)", desc_clean)
+        self.assertLess(desc_clean.index("天弘纳指100D"), desc_clean.index(f"📊 市场温度 {today}"))
 
     def test_extract_history_from_df_date_detection_and_window(self) -> None:
         from datetime import datetime, timedelta
@@ -936,19 +970,17 @@ class FundMonitorTest(unittest.TestCase):
 
         desc = mock_patch.call_args.kwargs["json"]["description"][0]["text"]["content"]
         self.assertLessEqual(len(desc), 1900)
-        self.assertIn("<!-- INTRADAY_DECISION -->", desc)
+        self.assertNotIn("<!-- INTRADAY_DECISION -->", desc)
+        self.assertNotIn("<!-- /INTRADAY_DECISION -->", desc)
         self.assertIn(f"🎯 午盘截单决策 {today}", desc)
         self.assertIn("…(已截断)", desc)
-        self.assertIn("<!-- /INTRADAY_DECISION -->", desc)
         self.assertIn(f"📊 市场温度 {today}", desc)
         self.assertIn("🇺🇸 纳指温度：250日线/回撤", desc)
 
-        idx_start = desc.index("<!-- INTRADAY_DECISION -->")
         idx_hdr = desc.index(f"🎯 午盘截单决策 {today}")
         idx_trunc = desc.index("…(已截断)")
-        idx_end = desc.index("<!-- /INTRADAY_DECISION -->")
         idx_temp = desc.index(f"📊 市场温度 {today}")
-        self.assertTrue(idx_start < idx_hdr < idx_trunc < idx_end < idx_temp)
+        self.assertTrue(idx_hdr < idx_trunc < idx_temp)
         mock_sync.assert_called_once_with(desc)
 
 

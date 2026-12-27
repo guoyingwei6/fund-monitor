@@ -50,6 +50,13 @@ EXCLUDED_BUCKET_ROLES = {"卫星清退", "待清退", "观察"}
 SATELLITE_EXIT_ROLES = {"卫星清退", "待清退"}
 FIFO_DISCLAIMER = "基于已入库流水测算，赎回前请核对支付宝费率页"
 
+# 支付宝专享 D 类/常见限购 QDII 兜底单日限额（元）；Notion「单日限额」有值时优先使用 Notion
+DEFAULT_DAILY_PURCHASE_LIMITS: dict[str, float] = {
+    "022525": 100.0,
+    "016452": 10.0,
+    "160213": 10.0,
+}
+
 # 场内目标 ETF / 美股指数映射（联接基金持有约 95% 目标 ETF + 5% 现金）
 TARGET_ETF_MAP: dict[str, tuple[str, float, str]] = {
     "022459": ("sz159361", 0.95, "场内目标ETF实时现价×95%(A500ETF易方达)"),
@@ -62,6 +69,81 @@ TARGET_ETF_MAP: dict[str, tuple[str, float, str]] = {
     "022525": ("s_usNDX", 0.95, "隔夜纳斯达克100收盘实涨跌×95%(.NDX)"),
     "160213": ("s_usNDX", 0.95, "隔夜纳斯达克100收盘实涨跌×95%(.NDX)"),
 }
+
+
+def shorten_fund_name(name: str) -> str:
+    """将冗长基金全称精简为适合手机推送单行展示的简称，并保留末尾份额类别。"""
+    raw = (name or "").strip()
+    if not raw:
+        return ""
+    s = re.sub(r"[（(]QDII[)）]", "", raw, flags=re.IGNORECASE)
+    s = s.replace("人民币", "").strip()
+
+    # 提取末尾份额字母（如 A/C/D/E/I/H）
+    cls_match = re.search(r"([A-Za-z])$", s)
+    share_cls = cls_match.group(1).upper() if cls_match else ""
+    body = s[:-1] if share_cls else s
+
+    replacements = (
+        ("交易型开放式指数证券投资基金", ""),
+        ("指数型发起式证券投资基金", ""),
+        ("证券投资基金", ""),
+        ("恒生港股通红利低波动", "港股通红利"),
+        ("恒生港股通红利低波", "港股通红利"),
+        ("标普红利低波50", "标普红利50"),
+        ("纳斯达克100", "纳指100"),
+        ("ETF发起式联接", ""),
+        ("ETF发起联接", ""),
+        ("ETF联接", ""),
+        ("发起式联接", ""),
+        ("指数发起式", ""),
+        ("指数发起", ""),
+        ("灵活配置混合", ""),
+        ("纯债债券", "纯债"),
+    )
+    for old, new in replacements:
+        body = body.replace(old, new)
+    body = re.sub(r"(纳指100)指数", r"\1", body)
+    body = body.replace("混合", "")
+    body = re.sub(r"\s+", "", body).strip("（）()·-")
+    return f"{body}{share_cls}" if body else raw
+
+
+def parse_daily_limit_from_html(html: str, code: str = "") -> float | None:
+    """从天天基金详情页 HTML 提取单日申购限额（元）；无明确限制时回退默认限额。"""
+    clean = re.sub(r"<[^>]+>|&nbsp;|\s+", " ", html or "")
+    match = re.search(r"交易状态：\s*(.*?)\s*(?:购买手续费|成立日期|基金经理)", clean)
+    status_text = match.group(1).strip() if match else clean
+
+    cap_match = re.search(r"单日累计购买上限\s*([\d,]+(?:\.\d+)?)\s*(万)?元", status_text)
+    if cap_match:
+        val = float(cap_match.group(1).replace(",", ""))
+        if cap_match.group(2) == "万":
+            val *= 10000.0
+        return val
+
+    if "暂停申购" in status_text and code not in DEFAULT_DAILY_PURCHASE_LIMITS:
+        return 0.0
+
+    return DEFAULT_DAILY_PURCHASE_LIMITS.get(code)
+
+
+def fetch_eastmoney_daily_limit(code: str) -> float | None:
+    """按需懒加载单只买入候选基金的单日申购限额（元）。"""
+    c = (code or "").strip()
+    if not c:
+        return None
+    try:
+        resp = requests.get(
+            f"https://fund.eastmoney.com/{c}.html",
+            headers=EASTMONEY_HEADERS,
+            timeout=5,
+        )
+        resp.raise_for_status()
+        resp.encoding = "utf-8"
+        return parse_daily_limit_from_html(resp.text, code=c)
+    except Exception:
+        return DEFAULT_DAILY_PURCHASE_LIMITS.get(c)
 
 
 def is_us_qdii_fund(name: str, code: str = "") -> bool:
@@ -235,6 +317,12 @@ def get_notion_funds() -> list[dict]:
         prev_nav = _safe_float((props.get("当前净值") or {}).get("number"), 0.0)
         valuation_signal = get_select("估值信号") or "暂无"
         monthly_dca = _safe_float((props.get("月定投") or {}).get("number"), 0.0)
+        daily_limit_raw = (props.get("单日限额") or {}).get("number")
+        daily_limit = (
+            max(0.0, _safe_float(daily_limit_raw, 0.0))
+            if daily_limit_raw is not None
+            else None
+        )
 
         if not (fund_code and fund_name):
             continue
@@ -256,6 +344,7 @@ def get_notion_funds() -> list[dict]:
             "prev_nav": prev_nav,
             "valuation_signal": valuation_signal,
             "monthly_dca": monthly_dca,
+            "daily_limit": daily_limit,
         })
 
     return funds
@@ -747,6 +836,7 @@ def analyze_recent_trades(
         in_transit_sell = 0.0
         in_transit_count = 0
         stale_pending_count = 0
+        today_buy_amount = 0.0
         locked_shares = 0.0
         is_qdii = is_us_qdii_fund(name, code)
 
@@ -755,6 +845,10 @@ def analyze_recent_trades(
             status = r["status"]
             t_date = r["trade_date"]
             raw_amt = r["raw_amount"]
+
+            # 0) 当日已申购金额（用于扣减单日限额剩余额度）
+            if t_type == "买入" and t_date == today_date and raw_amt > 0:
+                today_buy_amount += raw_amt
 
             # 1) 在途待确认调整：仅计入晚于最新持仓快照的待确认买卖
             if (
@@ -812,6 +906,7 @@ def analyze_recent_trades(
             "in_transit_buy": round(in_transit_buy, 2),
             "in_transit_sell": round(in_transit_sell, 2),
             "in_transit_count": in_transit_count,
+            "today_buy_amount": round(today_buy_amount, 2),
             "has_stale_pending": stale_pending_count > 0,
             "stale_pending_count": stale_pending_count,
             "latest_snapshot_date": latest_snapshot_date.isoformat() if latest_snapshot_date else None,
@@ -884,6 +979,7 @@ def evaluate_intraday_portfolio(
             "in_transit_buy": round(_safe_float(info.get("in_transit_buy"), 0.0), 2),
             "in_transit_sell": round(_safe_float(info.get("in_transit_sell"), 0.0), 2),
             "in_transit_count": int(info.get("in_transit_count", 0) or 0),
+            "today_buy_amount": round(_safe_float(info.get("today_buy_amount"), 0.0), 2),
             "has_stale_pending": bool(info.get("has_stale_pending", False)),
             "stale_pending_count": int(info.get("stale_pending_count", 0) or 0),
             "locked_confirmed_shares": round(locked_shares, 4),
@@ -1029,92 +1125,82 @@ def build_alert_message(
 ):
     direction = "up" if est_rate > 0 else "down"
     rate_str = f"{est_rate:+.2f}%"
-    action_text = (
-        "关注是否符合你的分批止盈或暂停买入计划"
-        if direction == "up"
-        else "关注是否符合你的分批买入或定投加仓计划"
-    )
-    context_lines: list[str] = []
-
-    if decision_ctx:
-        target_pct = _safe_float(decision_ctx.get("target_pct"), 0.0)
-        has_target = bool(decision_ctx.get("has_target", target_pct > 0))
-        role = (decision_ctx.get("role") or "").strip()
-        bucket_pct = _safe_float(decision_ctx.get("bucket_pct"), 0.0)
-        bucket_target_pct = _safe_float(decision_ctx.get("bucket_target_pct"), 0.0)
-        deviation = _safe_float(decision_ctx.get("deviation"), 0.0)
-        val_sig = decision_ctx.get("valuation_signal") or "暂无"
-        dca_sug = decision_ctx.get("dca_suggestion") or "100%"
-        suggestion = decision_ctx.get("suggestion") or "持有"
-        rebalance_amt = abs(_safe_float(decision_ctx.get("rebalance_amount"), 0.0))
-        penalty_free = _safe_float(decision_ctx.get("penalty_free_shares"), 0.0)
-        locked = _safe_float(decision_ctx.get("locked_confirmed_shares"), 0.0)
-        monthly_dca = _safe_float(decision_ctx.get("monthly_dca"), 0.0)
-        net_in_transit = _safe_float(decision_ctx.get("net_in_transit_amount"), 0.0)
-
-        if has_target:
-            context_lines.append(
-                f"桶仓位(预估): {bucket_pct * 100:.1f}% / 目标 {bucket_target_pct * 100:.1f}% (偏离 {deviation * 100:+.1f}%)"
-            )
-        else:
-            context_lines.append("桶仓位(预估): 未配置目标占比")
-        context_lines.append(f"估值/定投: {val_sig} | 定投倍率 {dca_sug}")
-        if net_in_transit != 0:
-            context_lines.append(f"在途调整: {net_in_transit:+,.0f} 元（已计入预估市值）")
-
-        if role in SATELLITE_EXIT_ROLES and target_pct == 0 and has_target:
-            if est_rate >= threshold or (locked == 0 and penalty_free > 0 and est_rate > 0):
-                action_text = (
-                    f"清退观察: 可考虑借上涨分批退出（免罚安全赎回上限 {penalty_free:.2f} 份；{FIFO_DISCLAIMER}）"
-                )
-            else:
-                action_text = "清退观察: 当前未满足冲高或全解锁飘红条件，静默等待 14:35 汇总"
-        elif direction == "up":
-            if suggestion == "建议卖出":
-                action_text = (
-                    f"桶已触发止盈/硬超配，建议卖出约 ¥{rebalance_amt:,.0f}"
-                    f"（免罚安全赎回上限 {penalty_free:.2f} 份；{FIFO_DISCLAIMER}）"
-                )
-            elif deviation >= REBALANCE_THRESHOLD - _BOUNDARY_EPS:
-                action_text = "软超配区间(+5%~+8%)，暂停定投/不追高，无需赎回"
-            elif val_sig == "高估":
-                action_text = "当前估值偏高，建议暂停追加，关注后续超配止盈信号"
-            else:
-                action_text = "当前未超配且未触发止盈，保持持有观察，等 14:35 汇总确认"
-        else:
-            if suggestion == "建议买入":
-                action_text = f"桶已低配，预计再平衡买入约 ¥{rebalance_amt:,.0f}（以 14:35 截单汇总为准）"
-            elif deviation >= REBALANCE_THRESHOLD - _BOUNDARY_EPS or val_sig == "高估":
-                action_text = "虽大跌但桶已超配/高估，按纪律忍住不加"
-            elif dca_sug == "暂停":
-                action_text = "当前定投建议为暂停，仅观察不加仓"
-            elif monthly_dca > 0:
-                amt = (monthly_dca / 4.0) * _parse_dca_multiplier(dca_sug)
-                action_text = f"未超配大跌，战术加仓参考约 ¥{amt:,.0f}（倍率 {dca_sug}，以 14:35 汇总为准）"
-            else:
-                action_text = f"未超配大跌，定投倍率参考 {dca_sug}（Notion 未配置月定投基数，请自行核定金额）"
-
     dir_cn = "涨幅" if direction == "up" else "跌幅"
-    excess = abs(est_rate) - threshold
-    title = f"{name} {rate_str}，已达{dir_cn}提醒阈值"
+    short_name = shorten_fund_name(name) if decision_ctx else name
+    title = f"{short_name} {rate_str}（达{dir_cn}阈值）" if decision_ctx else f"{name} {rate_str}，已达{dir_cn}提醒阈值"
+
+    if not decision_ctx:
+        action_text = (
+            "关注是否符合你的分批止盈或暂停买入计划"
+            if direction == "up"
+            else "关注是否符合你的分批买入或定投加仓计划"
+        )
+        excess = abs(est_rate) - threshold
+        body_lines = [
+            f"基金: {name} ({code})",
+            f"当前涨跌幅: {rate_str}",
+            f"触发条件: {dir_cn}≥{threshold:.2f}%",
+            f"超出阈值: {excess:.2f}个百分点" if excess > 0 else "触发情况: 刚好达到阈值",
+            f"操作提示: {action_text}",
+            f"最新估值: {est_nav:.4f}",
+            f"估值时间: {quote_time}",
+        ]
+        if quote_source:
+            body_lines.append(f"估值来源: {quote_source}")
+        if is_us_qdii_fund(name, code):
+            body_lines.append("特别提醒: 海外标的白天处于休市期，盘中展示隔夜美股指数收盘实涨跌，实际净值以确认公告为准。")
+        if PAGES_URL:
+            body_lines.append(f"查看详情: {PAGES_URL}")
+        return title, "\n".join(body_lines)
+
+    target_pct = _safe_float(decision_ctx.get("target_pct"), 0.0)
+    has_target = bool(decision_ctx.get("has_target", target_pct > 0))
+    role = (decision_ctx.get("role") or "").strip()
+    bucket_pct = _safe_float(decision_ctx.get("bucket_pct"), 0.0)
+    bucket_target_pct = _safe_float(decision_ctx.get("bucket_target_pct"), 0.0)
+    deviation = _safe_float(decision_ctx.get("deviation"), 0.0)
+    val_sig = decision_ctx.get("valuation_signal") or "暂无"
+    dca_sug = decision_ctx.get("dca_suggestion") or "100%"
+    suggestion = decision_ctx.get("suggestion") or "持有"
+    rebalance_amt = abs(_safe_float(decision_ctx.get("rebalance_amount"), 0.0))
+    ref_nav = _safe_float(decision_ctx.get("ref_nav"), est_nav)
+    penalty_free = _safe_float(decision_ctx.get("penalty_free_shares"), 0.0)
+    monthly_dca = _safe_float(decision_ctx.get("monthly_dca"), 0.0)
+
+    if role in SATELLITE_EXIT_ROLES and target_pct == 0 and has_target:
+        action_text = f"可清退 {penalty_free:,.2f} 份（以 14:35 操作单为准）"
+    elif direction == "up":
+        if suggestion == "建议卖出" and ref_nav > 0:
+            exec_shares = min(rebalance_amt / ref_nav, penalty_free)
+            action_text = f"预计卖出 {exec_shares:,.2f} 份（以 14:35 操作单为准）"
+        elif deviation >= REBALANCE_THRESHOLD - _BOUNDARY_EPS:
+            action_text = "软超配，暂停定投不赎回"
+        else:
+            action_text = "未触发止盈，等 14:35 操作单"
+    else:
+        if suggestion == "建议买入":
+            action_text = f"预计补仓约 ¥{rebalance_amt:,.0f}（以 14:35 操作单为准）"
+        elif deviation >= REBALANCE_THRESHOLD - _BOUNDARY_EPS or val_sig == "高估":
+            action_text = "已超配/高估，按纪律不加"
+        elif dca_sug == "暂停":
+            action_text = "定投已暂停，暂不加仓"
+        elif monthly_dca > 0:
+            amt = (monthly_dca / 4.0) * _parse_dca_multiplier(dca_sug)
+            action_text = f"参考加仓 ¥{amt:,.0f}（×{dca_sug}）"
+        else:
+            action_text = f"参考加仓倍率 ×{dca_sug}"
+
+    pos_line = (
+        f"仓位: {bucket_pct * 100:.1f}% / {bucket_target_pct * 100:.1f}% ({deviation * 100:+.1f}%) | {val_sig}"
+        if has_target
+        else f"仓位: 卫星清退 | 估值 {val_sig}"
+    )
     body_lines = [
-        f"基金: {name} ({code})",
-        f"当前涨跌幅: {rate_str}",
-        f"触发条件: {dir_cn}≥{threshold:.2f}%",
-        f"超出阈值: {excess:.2f}个百分点" if excess > 0 else "触发情况: 刚好达到阈值",
-        *context_lines,
-        f"操作提示: {action_text}",
-        f"最新估值: {est_nav:.4f}",
-        f"估值时间: {quote_time}",
+        f"{short_name} ({code}) {rate_str}（估值 {est_nav:.4f}）",
+        pos_line,
+        f"提示: {action_text}",
     ]
-    if quote_source:
-        body_lines.append(f"估值来源: {quote_source}")
-    if is_us_qdii_fund(name, code):
-        body_lines.append("特别提醒: 海外标的白天处于休市期，盘中展示隔夜美股指数收盘实涨跌，实际净值以确认公告为准。")
-    if PAGES_URL:
-        body_lines.append(f"查看详情: {PAGES_URL}")
-    body = "\n".join(body_lines)
-    return title, body
+    return title, "\n".join(body_lines)
 
 
 def _bucket_key_for_item(item: dict) -> str:
@@ -1124,12 +1210,32 @@ def _bucket_key_for_item(item: dict) -> str:
     return item.get("fund_code", "")
 
 
+def _resolve_daily_limit(
+    item: dict,
+    daily_limits: dict[str, float | None] | None = None,
+    limit_resolver=None,
+) -> float | None:
+    """解析单只买入候选基金的单日申购限额（元）：Notion 列优先 -> resolver/测试映射 -> 东财页面 -> 默认兜底。"""
+    if item.get("daily_limit") is not None:
+        return max(0.0, _safe_float(item.get("daily_limit"), 0.0))
+    code = item.get("fund_code", "")
+    if limit_resolver is not None:
+        val = limit_resolver(code)
+        return max(0.0, _safe_float(val, 0.0)) if val is not None else None
+    if daily_limits is not None:
+        val = daily_limits.get(code, DEFAULT_DAILY_PURCHASE_LIMITS.get(code))
+        return max(0.0, _safe_float(val, 0.0)) if val is not None else None
+    return fetch_eastmoney_daily_limit(code)
+
+
 def build_intraday_decision_summary(
     evaluated: list[dict],
     now: datetime,
     stale_pending_funds: list[str] | None = None,
+    daily_limits: dict[str, float | None] | None = None,
+    limit_resolver=None,
 ) -> dict:
-    """生成 14:35 截单前行动汇总，返回 Bark 级别/正文及 Notion 标记区块。"""
+    """生成极简可执行的 14:35 截单操作单（买按 ¥ 计且受单日限额约束，卖/清按免罚份数计，零静默噪音）。"""
     ordered = sorted(
         evaluated,
         key=lambda f: (
@@ -1144,10 +1250,8 @@ def build_intraday_decision_summary(
         by_bucket.setdefault(_bucket_key_for_item(item), []).append(item)
 
     actions: list[dict] = []
-    notes: list[str] = []
     active_buy_buckets: set[str] = set()
     active_sell_buckets: set[str] = set()
-    soft_paused_buckets: set[str] = set()
 
     for item in ordered:
         code = item.get("fund_code", "")
@@ -1170,7 +1274,7 @@ def build_intraday_decision_summary(
         bucket_members = by_bucket.get(bucket_key, [item])
         is_shared = bool(item.get("bucket_is_shared"))
 
-        # 1) 核心桶低配再平衡买入（共享桶去重，优先选 target_pct > 0 活跃通道）
+        # 1) 核心桶低配再平衡买入（输出元，按单日限额及今日已买金额封顶）
         if target_pct > 0 and suggestion == "建议买入":
             if bucket_key not in active_buy_buckets:
                 active_buy_buckets.add(bucket_key)
@@ -1178,179 +1282,144 @@ def build_intraday_decision_summary(
                     m for m in bucket_members
                     if _safe_float(m.get("target_pct"), 0.0) > 0 and m.get("suggestion") == "建议买入"
                 ]
-                buy_amt = sum(abs(_safe_float(m.get("rebalance_amount"), 0.0)) for m in active_buyers)
-                bucket_in_transit = sum(max(0.0, _safe_float(m.get("net_in_transit_amount"), 0.0)) for m in bucket_members)
-                transit_hint = f"，已计入在途 +¥{bucket_in_transit:,.0f}" if bucket_in_transit > 0 else ""
-                if len(active_buyers) > 1 and role:
-                    parts = "、".join(
-                        f"{m['fund_name']}({m['fund_code']}) ¥{abs(_safe_float(m.get('rebalance_amount'), 0.0)):,.0f}"
-                        for m in active_buyers
-                    )
-                    text = f"买入 {role}桶 合计 ¥{buy_amt:,.0f}（{parts}；低配 {deviation * 100:+.1f}%{transit_hint}）"
-                else:
-                    label = role if (is_shared and role) else f"{name}({code})"
-                    text = f"买入 {name}({code}) ¥{buy_amt:,.0f}（{label}低配 {deviation * 100:+.1f}%{transit_hint}）"
-                actions.append({
-                    "type": "rebalance_buy",
-                    "fund_code": code,
-                    "bucket": bucket_key,
-                    "amount": round(buy_amt, 2),
-                    "text": text,
-                })
+                for m in active_buyers:
+                    m_code = m.get("fund_code", "")
+                    m_name = m.get("fund_name", "")
+                    raw_buy_amt = abs(_safe_float(m.get("rebalance_amount"), 0.0))
+                    cap = _resolve_daily_limit(m, daily_limits=daily_limits, limit_resolver=limit_resolver)
+                    today_bought = _safe_float(m.get("today_buy_amount"), 0.0)
+                    capped = False
+                    if cap is not None:
+                        remaining_quota = max(0.0, cap - today_bought)
+                        if remaining_quota < 1.0:
+                            continue
+                        capped = raw_buy_amt > remaining_quota + 1e-6
+                        buy_amt = round(min(raw_buy_amt, remaining_quota))
+                    else:
+                        buy_amt = round(raw_buy_amt)
+                    if buy_amt < 1 or (buy_amt < 10 and not (cap is not None and cap <= 10.0)):
+                        continue
+                    amt_str = f"¥{buy_amt:,.0f} (限额)" if capped else f"¥{buy_amt:,.0f}"
+                    text = f"🟢 买｜{shorten_fund_name(m_name)} ({m_code})｜{amt_str}"
+                    actions.append({
+                        "type": "rebalance_buy",
+                        "fund_code": m_code,
+                        "bucket": bucket_key,
+                        "amount": float(buy_amt),
+                        "capped": capped,
+                        "text": text,
+                    })
             continue
 
-        # 2) 核心桶大跌战术加仓（仅在非再平衡买入时触发）
+        # 2) 核心桶大跌战术加仓（仅在非再平衡买入、未超配且非高估时触发）
         if (
             target_pct > 0
             and est_rate is not None
             and est_rate <= -threshold
             and suggestion != "建议买入"
+            and deviation < REBALANCE_THRESHOLD - _BOUNDARY_EPS
+            and val_sig != "高估"
+            and dca_sug != "暂停"
+            and bucket_key not in active_buy_buckets
         ):
-            if deviation >= REBALANCE_THRESHOLD - _BOUNDARY_EPS or val_sig == "高估":
-                reason = (
-                    "桶已超配且高估"
-                    if (deviation >= REBALANCE_THRESHOLD - _BOUNDARY_EPS and val_sig == "高估")
-                    else ("桶已超配" if deviation >= REBALANCE_THRESHOLD - _BOUNDARY_EPS else "估值高估")
-                )
-                notes.append(
-                    f"{name}({code}) {est_rate:+.2f}%（{reason}，偏离 {deviation * 100:+.1f}%），虽大跌但桶已超配/高估，按纪律忍住不加"
-                )
-            elif bucket_key not in active_buy_buckets:
-                if dca_sug == "暂停":
-                    notes.append(f"{name}({code}) 虽大跌 {est_rate:+.2f}%，但定投倍率已暂停")
+            active_buy_buckets.add(bucket_key)
+            if monthly_dca > 0:
+                raw_amt = (monthly_dca / 4.0) * _parse_dca_multiplier(dca_sug)
+                cap = _resolve_daily_limit(item, daily_limits=daily_limits, limit_resolver=limit_resolver)
+                today_bought = _safe_float(item.get("today_buy_amount"), 0.0)
+                capped = False
+                if cap is not None:
+                    remaining_quota = max(0.0, cap - today_bought)
+                    if remaining_quota < 1.0:
+                        continue
+                    capped = raw_amt > remaining_quota + 1e-6
+                    buy_amt = round(min(raw_amt, remaining_quota))
                 else:
-                    active_buy_buckets.add(bucket_key)
-                    if monthly_dca > 0:
-                        amt = (monthly_dca / 4.0) * _parse_dca_multiplier(dca_sug)
-                        text = (
-                            f"加仓 {name}({code}) ¥{amt:,.0f}"
-                            f"（大跌 {est_rate:+.2f}%，定投倍率 {dca_sug}，偏离 {deviation * 100:+.1f}%）"
-                        )
-                        action_amt = round(amt, 2)
-                    else:
-                        text = (
-                            f"加仓 {name}({code}) 定投倍率 {dca_sug}"
-                            f"（大跌 {est_rate:+.2f}%，Notion 未配置月定投基数）"
-                        )
-                        action_amt = None
-                    actions.append({
-                        "type": "tactical_buy",
-                        "fund_code": code,
-                        "bucket": bucket_key,
-                        "amount": action_amt,
-                        "multiplier": dca_sug,
-                        "text": text,
-                    })
+                    buy_amt = round(raw_amt)
+                if buy_amt < 1 or (buy_amt < 10 and not (cap is not None and cap <= 10.0)):
+                    continue
+                amt_str = f"¥{buy_amt:,.0f} (限额)" if capped else f"¥{buy_amt:,.0f}"
+                text = f"🟢 买｜{shorten_fund_name(name)} ({code})｜{amt_str}"
+                actions.append({
+                    "type": "tactical_buy",
+                    "fund_code": code,
+                    "bucket": bucket_key,
+                    "amount": float(buy_amt),
+                    "multiplier": dca_sug,
+                    "capped": capped,
+                    "text": text,
+                })
+            else:
+                text = f"🟢 买｜{shorten_fund_name(name)} ({code})｜定投×{dca_sug}"
+                actions.append({
+                    "type": "tactical_buy",
+                    "fund_code": code,
+                    "bucket": bucket_key,
+                    "amount": None,
+                    "multiplier": dca_sug,
+                    "capped": False,
+                    "text": text,
+                })
 
-        # 3) 核心桶硬超配或超配高估止盈卖出（共享桶合并列出各份额与免罚上限）
+        # 3) 核心桶硬超配或超配高估止盈卖出（直接换算为免罚可执行份额）
         if suggestion == "建议卖出" and (target_pct > 0 or is_shared or role not in SATELLITE_EXIT_ROLES):
             if has_target and bucket_key not in active_sell_buckets:
                 active_sell_buckets.add(bucket_key)
                 sell_members = [m for m in bucket_members if m.get("suggestion") == "建议卖出"]
-                sell_amt = sum(abs(_safe_float(m.get("rebalance_amount"), 0.0)) for m in sell_members)
-                if len(sell_members) > 1 and role:
-                    detail_parts = []
-                    for m in sell_members:
-                        m_lock = _safe_float(m.get("locked_confirmed_shares"), 0.0)
-                        m_free = _safe_float(m.get("penalty_free_shares"), 0.0)
-                        m_amt = abs(_safe_float(m.get("rebalance_amount"), 0.0))
-                        lock_tag = f"/锁定 {m_lock:.2f} 份" if m_lock > 0 else ""
-                        detail_parts.append(
-                            f"{m['fund_name']}({m['fund_code']}) ¥{m_amt:,.0f}(免罚上限 {m_free:.2f} 份{lock_tag})"
-                        )
-                    text = (
-                        f"卖出 {role}桶 合计 ¥{sell_amt:,.0f}（偏离 {deviation * 100:+.1f}%）: "
-                        + "；".join(detail_parts)
-                        + f"（{FIFO_DISCLAIMER}）"
-                    )
-                else:
-                    sm = sell_members[0]
-                    sm_lock = _safe_float(sm.get("locked_confirmed_shares"), 0.0)
-                    sm_free = _safe_float(sm.get("penalty_free_shares"), 0.0)
-                    lock_hint = f"，锁定 {sm_lock:.2f} 份" if sm_lock > 0 else ""
-                    text = (
-                        f"卖出 {sm['fund_name']}({sm['fund_code']}) ¥{sell_amt:,.0f}"
-                        f"（偏离 {deviation * 100:+.1f}%，免罚安全赎回上限 {sm_free:.2f} 份{lock_hint}；{FIFO_DISCLAIMER}）"
-                    )
-                actions.append({
-                    "type": "rebalance_sell",
-                    "fund_code": code,
-                    "bucket": bucket_key,
-                    "amount": round(sell_amt, 2),
-                    "text": text,
-                })
+                for m in sell_members:
+                    m_code = m.get("fund_code", "")
+                    m_name = m.get("fund_name", "")
+                    m_nav = _safe_float(m.get("ref_nav"), 0.0)
+                    if m_nav <= 0:
+                        continue
+                    desired_sell_amt = abs(_safe_float(m.get("rebalance_amount"), 0.0))
+                    desired_shares = desired_sell_amt / m_nav
+                    m_free = _safe_float(m.get("penalty_free_shares"), 0.0)
+                    exec_shares = min(desired_shares, m_free)
+                    if exec_shares <= 0.01 or (exec_shares * m_nav) < 10.0:
+                        continue
+                    text = f"🔴 卖｜{shorten_fund_name(m_name)} ({m_code})｜{exec_shares:,.2f} 份"
+                    actions.append({
+                        "type": "rebalance_sell",
+                        "fund_code": m_code,
+                        "bucket": bucket_key,
+                        "shares": round(exec_shares, 2),
+                        "amount": round(exec_shares * m_nav, 2),
+                        "text": text,
+                    })
             continue
 
-        # 4) 卫星清退 / 待清退：仅在冲高 ≥ 阈值 或 全解锁且当日飘红 时响铃
+        # 4) 卫星清退 / 待清退：仅在冲高 ≥ 阈值 或 全解锁且当日飘红 时上单，其余静默不汇报
         if role in SATELLITE_EXIT_ROLES and target_pct == 0 and has_target and shares > 0:
             is_surge = est_rate is not None and est_rate >= threshold
             is_unlocked_green = (
-                locked == 0
-                and penalty_free > 0
+                locked <= 0.0
+                and penalty_free > 0.01
                 and est_rate is not None
                 and est_rate > 0
             )
-            if is_surge or is_unlocked_green:
-                reason = f"冲高 {est_rate:+.2f}%" if is_surge else f"已全解锁且飘红 {est_rate:+.2f}%"
-                lock_hint = f"，锁定 {locked:.2f} 份" if locked > 0 else ""
-                text = (
-                    f"清退 {name}({code})（{reason}，免罚安全赎回上限 {penalty_free:.2f} 份{lock_hint}；{FIFO_DISCLAIMER}）"
-                )
+            if (is_surge or is_unlocked_green) and penalty_free > 0.01:
+                action_tag = "清" if locked <= 0.0 else "卖"
+                text = f"🔴 {action_tag}｜{shorten_fund_name(name)} ({code})｜{penalty_free:,.2f} 份"
                 actions.append({
                     "type": "satellite_exit",
                     "fund_code": code,
                     "bucket": bucket_key,
+                    "shares": round(penalty_free, 2),
                     "amount": round(projected_value, 2),
                     "text": text,
                 })
-            else:
-                rate_txt = f"{est_rate:+.2f}%" if est_rate is not None else "暂无估值"
-                lock_txt = f"仍锁定 {locked:.2f} 份" if locked > 0 else "未翻红"
-                notes.append(f"卫星清退 {name}({code}): {rate_txt}（{lock_txt}，静默观察）")
-            continue
-
-        # 软超配暂停定投提示（+5% ~ +8% 非高估）
-        if (
-            target_pct > 0
-            and suggestion == "持有"
-            and (REBALANCE_THRESHOLD - _BOUNDARY_EPS) <= deviation < (HARD_OVERWEIGHT_THRESHOLD - _BOUNDARY_EPS)
-            and bucket_key not in soft_paused_buckets
-        ):
-            soft_paused_buckets.add(bucket_key)
-            label = role if (is_shared and role) else f"{name}({code})"
-            notes.append(f"{label} 偏离 {deviation * 100:+.1f}%（软超配暂停定投，无需赎回）")
-
-    # 桶偏离概览（仅针对有目标占比的桶去重统计）
-    bucket_drifts: list[tuple[str, float]] = []
-    seen_drift_buckets: set[str] = set()
-    for item in ordered:
-        b_target = _safe_float(item.get("bucket_target_pct"), 0.0)
-        b_key = _bucket_key_for_item(item)
-        if b_target > 0 and b_key not in seen_drift_buckets:
-            seen_drift_buckets.add(b_key)
-            label = (item.get("role") or "").strip() if item.get("bucket_is_shared") else item.get("fund_name", b_key)
-            bucket_drifts.append((label or b_key, _safe_float(item.get("deviation"), 0.0)))
-
-    drift_line = ""
-    if bucket_drifts:
-        devs = [d for _, d in bucket_drifts]
-        max_label, max_dev = max(bucket_drifts, key=lambda pair: abs(pair[1]))
-        drift_line = f"偏离范围: {min(devs) * 100:+.1f}% ~ {max(devs) * 100:+.1f}%（最大 {max_label} {max_dev * 100:+.1f}%）"
-
-    in_transit_total = sum(int(item.get("in_transit_count", 0) or 0) for item in evaluated)
-    if in_transit_total > 0:
-        notes.append(f"在途待确认: {in_transit_total} 笔（已计入预估市值）")
 
     if stale_pending_funds is None:
         stale_list = [
-            f"{item['fund_name']}({item['fund_code']})"
+            f"{shorten_fund_name(item['fund_name'])}({item['fund_code']})"
             for item in evaluated
             if int(item.get("stale_pending_count", 0) or 0) > 0
         ]
     else:
         stale_list = list(stale_pending_funds)
     stale_line = (
-        f"⚠️ 待确认超7天未更新: {'、'.join(stale_list)}，请补发持仓快照"
+        f"⚠️ 待确认超7天: {'、'.join(stale_list)}，请补快照"
         if stale_list
         else ""
     )
@@ -1358,33 +1427,21 @@ def build_intraday_decision_summary(
     has_action = bool(actions)
     level = "timeSensitive" if has_action else "passive"
     if has_action:
-        title = f"【14:35截单决策】今日 {len(actions)} 项建议操作"
-        concise_lines = [f"• {a['text']}" for a in actions]
+        title = f"【14:35操作单】今日 {len(actions)} 笔"
+        concise_lines = [a["text"] for a in actions]
     else:
-        title = "【14:35巡检】今日无操作，继续躺平"
-        concise_lines = ["• 今日无操作，继续躺平"]
-        if drift_line:
-            concise_lines.append(drift_line)
+        title = "【14:35巡检】今日无操作"
+        concise_lines = ["五桶偏离均在阈值内，继续躺平。"]
 
-    if has_action and drift_line:
-        concise_lines.append(drift_line)
-    for n in notes:
-        concise_lines.append(f"备注: {n}")
     if stale_line:
         concise_lines.append(stale_line)
 
-    bark_lines = list(concise_lines)
-    if PAGES_URL:
-        bark_lines.append(f"查看详情: {PAGES_URL}")
-    bark_body = "\n".join(bark_lines)
-
+    bark_body = "\n".join(concise_lines)
     ts_label = now.strftime("%Y-%m-%d %H:%M")
     notion_block = "\n".join([
-        INTRADAY_DECISION_START,
         "———————————————————————————",
         f"{DECISION_HEADER_PREFIX} {ts_label}：",
         *concise_lines,
-        INTRADAY_DECISION_END,
     ])
 
     return {
@@ -1398,11 +1455,29 @@ def build_intraday_decision_summary(
 
 
 def _strip_decision_block(text: str) -> str:
+    """移除旧版 HTML 注释决策块与新版分隔线决策块，保留策略前缀和市场温度。"""
     pattern = re.compile(
         re.escape(INTRADAY_DECISION_START) + r".*?" + re.escape(INTRADAY_DECISION_END) + r"\n?",
         re.DOTALL,
     )
-    return pattern.sub("", text)
+    cleaned = pattern.sub("", text or "")
+    lines = cleaned.splitlines()
+    kept: list[str] = []
+    skipping = False
+    for line in lines:
+        stripped = line.strip()
+        if not skipping and stripped.startswith(DECISION_HEADER_PREFIX):
+            if kept and kept[-1].strip().startswith("———"):
+                kept.pop()
+            skipping = True
+            continue
+        if skipping:
+            if stripped.startswith("———") or stripped.startswith("📊 市场温度") or stripped == MARKET_CALLOUT_MARKER:
+                skipping = False
+                kept.append(line)
+            continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def _fit_notion_description(
@@ -1411,7 +1486,14 @@ def _fit_notion_description(
     market_tail: str,
     max_len: int = 1840,
 ) -> str:
-    """组装 Notion 描述区并保证总长度严格 < 1850 字符，且不破坏决策标记。"""
+    """组装 Notion 描述区并保证总长度严格 < 1850 字符，不输出外露 HTML 决策注释标记。"""
+    # 若传入仍带有旧版注释标记，先剥离以保持 Notion 展示清爽
+    clean_lines = [
+        line for line in notion_block.splitlines()
+        if line.strip() not in (INTRADAY_DECISION_START, INTRADAY_DECISION_END)
+    ]
+    notion_block = "\n".join(clean_lines).strip()
+
     def join_parts(s_part: str, d_part: str, m_part: str) -> str:
         items = []
         if s_part:
@@ -1426,19 +1508,18 @@ def _fit_notion_description(
     if len(combined) <= max_len:
         return combined
 
-    # 1) 优先压缩决策块正文行，完整保留首尾 marker 与标题行
+    # 1) 优先压缩决策块正文行，保留分隔线与标题行
     d_lines = notion_block.splitlines()
-    if len(d_lines) >= 4 and d_lines[0].strip() == INTRADAY_DECISION_START and d_lines[-1].strip() == INTRADAY_DECISION_END:
-        header_lines = d_lines[:3]
-        body_lines = d_lines[3:-1]
-        footer_line = d_lines[-1]
-        while body_lines and len(join_parts(strategy_text, "\n".join([*header_lines, *body_lines, "…(已截断)", footer_line]), market_tail)) > max_len:
-            body_lines.pop()
-        if len(body_lines) < len(d_lines[3:-1]):
-            notion_block = "\n".join([*header_lines, *body_lines, "…(已截断)", footer_line])
-        combined = join_parts(strategy_text, notion_block, market_tail)
-        if len(combined) <= max_len:
-            return combined
+    header_idx = next((i for i, line in enumerate(d_lines) if line.strip().startswith(DECISION_HEADER_PREFIX)), 0)
+    header_lines = d_lines[:header_idx + 1]
+    body_lines = d_lines[header_idx + 1:]
+    while body_lines and len(join_parts(strategy_text, "\n".join([*header_lines, *body_lines, "…(已截断)"]), market_tail)) > max_len:
+        body_lines.pop()
+    if len(body_lines) < len(d_lines[header_idx + 1:]):
+        notion_block = "\n".join([*header_lines, *body_lines, "…(已截断)"])
+    combined = join_parts(strategy_text, notion_block, market_tail)
+    if len(combined) <= max_len:
+        return combined
 
     # 2) 若仍超限，裁剪下方市场温度尾部
     if market_tail:
@@ -1451,18 +1532,17 @@ def _fit_notion_description(
         if len(combined) <= max_len:
             return combined
 
-    # 3) 兜底裁剪策略前缀，保留标记完整
+    # 3) 兜底裁剪策略前缀
     budget = max_len - len(join_parts("", notion_block, "")) - 1
     strategy_text = strategy_text[:max(0, budget)].rstrip() if budget > 0 else ""
     combined = join_parts(strategy_text, notion_block, "")
     if len(combined) <= max_len:
         return combined
 
-    # 极端兜底：仅保留最小闭合决策块
-    minimal_lines = notion_block.splitlines()[:3]
-    minimal_budget = max_len - len(MARKET_CALLOUT_MARKER) - len(INTRADAY_DECISION_END) - 10
+    minimal_lines = header_lines or notion_block.splitlines()[:2]
+    minimal_budget = max_len - len(MARKET_CALLOUT_MARKER) - 4
     head = "\n".join(minimal_lines)[:max(0, minimal_budget)]
-    return f"{MARKET_CALLOUT_MARKER}\n{head}\n{INTRADAY_DECISION_END}"[:max_len]
+    return f"{MARKET_CALLOUT_MARKER}\n{head}"[:max_len]
 
 
 def _sync_parent_page_decision_callout(db_json: dict, new_desc: str) -> None:
@@ -1666,7 +1746,7 @@ def main():
     evaluated = evaluate_intraday_portfolio(funds, quotes, trade_info=trade_info)
     eval_by_code = {item["fund_code"]: item for item in evaluated}
     stale_pending_funds = [
-        f"{item['fund_name']}({item['fund_code']})"
+        f"{shorten_fund_name(item['fund_name'])}({item['fund_code']})"
         for item in evaluated
         if item.get("stale_pending_count", 0) > 0
     ]
@@ -1701,6 +1781,21 @@ def main():
 
         if not direction:
             continue
+
+        # 卫星清退旧基仅卖不买：静音所有下跌异动，且全锁定期内不推上涨提醒
+        eval_item = eval_by_code.get(code) or {}
+        is_satellite_exit = (
+            (eval_item.get("role") or fund.get("role") or "").strip() in SATELLITE_EXIT_ROLES
+            and _safe_float(eval_item.get("target_pct", fund.get("target_ratio")), 0.0) == 0.0
+            and bool(eval_item.get("has_target", fund.get("has_target", False)))
+        )
+        if is_satellite_exit:
+            if direction == "down":
+                print(f"      ↳ 卫星清退只出不进，静音下跌提醒 ({rate_str})")
+                continue
+            if _safe_float(eval_item.get("penalty_free_shares"), 0.0) <= 0.01:
+                print("      ↳ 卫星清退份额仍在7天锁定期内，静音上涨提醒")
+                continue
 
         # 防重检测：同一方向当天默认只提醒一次，除非涨跌幅又进一步扩大 1.0%
         state_key = f"{code}:{direction}"
