@@ -24,8 +24,10 @@ PAGES_URL = os.environ.get("PAGES_URL", "https://guoyingwei6.github.io/fund-moni
 # 再平衡触发阈值：实际配比偏离目标超过此值时触发建议
 # 例如 0.05 = 5%（目标30%，实际>35%或<25%时触发）
 REBALANCE_THRESHOLD = float(os.environ.get("REBALANCE_THRESHOLD", "0.05"))
-# 硬超配止盈阈值：偏离目标达到此值时，无论估值如何都触发「建议卖出」
+# 硬超配止盈阈值：仅在 CORE_SELL_ENABLED=true（方案 B）时触发主线「建议卖出」
 HARD_OVERWEIGHT_THRESHOLD = float(os.environ.get("HARD_OVERWEIGHT_THRESHOLD", "0.08"))
+# 方案 A（默认关闭）：主线五桶仅通过「暂停买入」做增量再平衡，不主动建议赎回底仓；设为 true 启用主线止盈卖出
+CORE_SELL_ENABLED = os.environ.get("CORE_SELL_ENABLED", "false").lower() in ("1", "true", "yes")
 
 # Notion 顶部说明区标记（与 fund_intraday_alert.py 保持一致）
 MARKET_CALLOUT_MARKER = "<!-- MARKET_CALLOUT -->"
@@ -1588,20 +1590,25 @@ def update_market_callout(
 
 # ── 再平衡逻辑 ─────────────────────────────────────────
 
-def calculate_rebalancing(funds: list, total_value: float) -> list:
+def calculate_rebalancing(
+    funds: list,
+    total_value: float,
+    allow_core_sell: bool | None = None,
+) -> list:
     """
-    计算每只基金的再平衡建议（统一分层止盈口径）。
+    计算每只基金的再平衡建议。
 
     支持三种口径：
       1. 同一「功能定位」多基金合并桶（如存量限购 + 增量新通道同属「美股科技」且目标占比之和 > 0）：
-         按合计市值统一考核偏离；偏离 < -5% 建议买入，
-         偏离 >= +8% 或 (偏离 > +5% 且桶代表估值信号为「高估」) 时建议卖出，
-         +5% ~ +8% 且非「高估」保持「持有」（软超配仅暂停定投、不赎回）。
+         按合计市值统一考核偏离；偏离 < -5% 建议买入；
+         默认方案 A（allow_core_sell=False）：主线超配仅保持「持有」（配合定投「暂停」做增量再平衡）；
+         方案 B（allow_core_sell=True）：偏离 >= +8% 或 (偏离 > +5% 且估值「高估」) 时建议卖出。
       2. 独立基金且显式填写目标占比为 0%（如「卫星清退」旧基）：
          按只出不进纳管，有持仓即标记「建议卖出」（其它 0% 目标按 >5% 触发）。
       3. 独立常规基金 / 未填写目标占比：
-         未填为「待确认」，常规按上述统一分层止盈口径判断。
+         未填为「待确认」，常规按上述口径判断。
     """
+    core_sell = CORE_SELL_ENABLED if allow_core_sell is None else bool(allow_core_sell)
     excluded_bucket_roles = {"卫星清退", "待清退", "观察"}
     role_groups: dict[str, list[int]] = {}
     for idx, fund in enumerate(funds):
@@ -1644,7 +1651,7 @@ def calculate_rebalancing(funds: list, total_value: float) -> list:
             else:
                 bucket_val = fund.get("valuation_signal", "")
 
-            should_sell = (
+            should_sell = core_sell and (
                 group_dev_cmp >= HARD_OVERWEIGHT_THRESHOLD
                 or (group_dev_cmp > REBALANCE_THRESHOLD and bucket_val == "高估")
             )
@@ -1658,7 +1665,7 @@ def calculate_rebalancing(funds: list, total_value: float) -> list:
                 else:
                     suggestion = "持有"
                     rebalance_amount = 0.0
-                    deviation = 0.0
+                    deviation = group_deviation if group_dev_cmp >= REBALANCE_THRESHOLD else 0.0
             else:
                 weight = target_pct / group_target_pct
                 rebalance_amount = group_diff_amount * weight
@@ -1688,7 +1695,7 @@ def calculate_rebalancing(funds: list, total_value: float) -> list:
             val_sig = fund.get("valuation_signal", "")
             if dev_cmp < -REBALANCE_THRESHOLD:
                 suggestion = "建议买入"
-            elif (
+            elif core_sell and (
                 dev_cmp >= HARD_OVERWEIGHT_THRESHOLD
                 or (dev_cmp > REBALANCE_THRESHOLD and val_sig == "高估")
             ):

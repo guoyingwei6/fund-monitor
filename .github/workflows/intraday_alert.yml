@@ -66,6 +66,8 @@ jobs:
           QDII_ALERT_THRESHOLD: "2.0"
           REBALANCE_THRESHOLD: "0.05"
           HARD_OVERWEIGHT_THRESHOLD: "0.08"
+          MONTHLY_BUY_BUDGET: "2000"
+          CORE_SELL_ENABLED: "false"
           TEST_NOTIFICATION: ${{ inputs.test_notification || 'false' }}
           FORCE_CHECK: ${{ inputs.force_check || 'false' }}
           FORCE_DECISION_SUMMARY: ${{ inputs.force_decision_summary || 'false' }}

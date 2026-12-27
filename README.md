@@ -26,7 +26,7 @@
    - **Cloudflare 原生 Cron 准点巡检**：工作日午盘 **`13:05–14:50`（北京时间）** 由 Cloudflare Worker（`fund-image`）原生 Cron Trigger（`5,20,35,50 5-6 * * MON-FRI`）每 15 分钟触发 GitHub Actions `intraday_alert.yml`，另设 GitHub Actions `14:27 CST`（`27 6 * * 1-5`）兜底与 `15:06–16:30` 收盘复盘缓冲窗口。
    - **早盘静音机制**：早盘（`09:25–11:35`）默认静音不推 Bark（场外基金统一按 `15:00` 收盘净值成交，午盘信号更准）；网页看板仍全天实时展示估值。
    - **`13:05–14:20` 单基异动升级**：推送消息附带实时合并桶预估偏离、估值信号与上下文动作提示；纯债等无盘中估算标的按 `est_nav → 最新净值 → 当前净值` 回退计价。
-   - **`14:35` 截单前决策引擎（`14:30–14:55` 窗口）**：结合实时估值与 Notion `交易流水` 在途/锁定明细，以极简三列单行格式推送今日可执行指令（`🟢 买｜简称 (代码)｜¥金额` 受单日限额封顶并扣减当日已买、`🔴 卖/清｜简称 (代码)｜免罚份数`），静默观察与下跌中的 `卫星清退` 不汇报；仅写入**私密**的 Notion 顶部说明区（无外露 HTML 注释标记）与 Bark（有操作 `timeSensitive`，无操作 `passive`），公开 GitHub Pages 维持零 PII。内置本地缓存 + Notion 日期标记双层每日防重。
+   - **`14:35` 截单前决策引擎（`14:30–14:55` 窗口）**：默认采用**方案 A（增量建仓优先 · 主线五桶只买不卖）+ `¥2,000/月`（`¥500/周`）自动控速分配**；结合实时估值与 Notion `交易流水` 在途/锁定/本月已买明细，以极简三列单行格式推送今日可执行指令（`🟢 买入｜简称 (代码)｜买 ¥金额`、`🔴 清仓/减仓｜简称 (代码)｜全部卖出/部分卖出 份数（约 ¥金额）`），静默观察与下跌中的 `卫星清退` 不汇报；仅写入**私密**的 Notion 顶部说明区（无外露 HTML 注释标记）与 Bark（有操作 `timeSensitive`，无操作 `passive`），公开 GitHub Pages 维持零 PII。内置本地缓存 + Notion 日期标记双层每日防重。
    - **三层高准度估值管道**：
      1. ETF 联接基金优先采用腾讯免 Referer **场内目标 ETF 实时现价 × 95%**（`TARGET_ETF_MAP`）；
      2. 美股纳指 100 QDII 采用 **隔夜 `.NDX` 收盘实涨跌 × 95%**（阈值 `±2.0%`，同指数去重仅推一次；精准区分 A 股标普红利与美股 QDII）；
@@ -256,9 +256,12 @@ python -m unittest discover -s tests -v
 export NOTION_DATABASE_ID=基金持仓数据库ID
 export NOTION_TRADES_DATABASE_ID=交易流水数据库ID
 
-# 再平衡与分级止盈偏离阈值
+# 再平衡与方案 A 预算控速配置
 export REBALANCE_THRESHOLD=0.05       # 软超配暂停 / 低配再平衡买阈值，默认 0.05（±5%）
-export HARD_OVERWEIGHT_THRESHOLD=0.08 # 硬超配卖出阈值，默认 0.08（+8%）
+export HARD_OVERWEIGHT_THRESHOLD=0.08 # 硬超配卖出阈值（仅 CORE_SELL_ENABLED=true 生效），默认 0.08（+8%）
+export MONTHLY_BUY_BUDGET=2000        # 月度买入总预算上限（元），默认 2000
+export WEEKLY_BUY_BUDGET=500          # 周度控速预算（元），默认按月度预算 ÷ 4 自动计算
+export CORE_SELL_ENABLED=false        # false=方案 A（主线只买不卖，仅清退卫星）；true=方案 B（主线止盈卖出）
 
 # 盘中异动提醒阈值（百分比）
 export STOCK_ALERT_THRESHOLD=1.5      # 股票层默认 ±1.5%
