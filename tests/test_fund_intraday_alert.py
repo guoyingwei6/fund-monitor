@@ -28,8 +28,10 @@ from fund_intraday_alert import (
     is_us_qdii_fund,
     load_state,
     main,
+    parse_daily_limit_from_html,
     save_state,
     send_bark_alert,
+    shorten_fund_name,
     sync_notion_intraday_decision,
 )
 
@@ -546,10 +548,10 @@ class FundIntradayAlertTest(unittest.TestCase):
 
         evaluated = evaluate_intraday_portfolio(funds, quotes, {"022459": stale_info})
         summary = build_intraday_decision_summary(
-            evaluated, datetime(2026, 12, 25, 14, 35, tzinfo=CST), stale_pending_funds=["易方达中证A500ETF联接A(022459)"]
+            evaluated, datetime(2026, 12, 25, 14, 35, tzinfo=CST), stale_pending_funds=["易方达中证A500A(022459)"], daily_limits={}
         )
-        self.assertIn("待确认超7天未更新", summary["bark_body"])
-        self.assertIn("请补发持仓快照", summary["notion_block"])
+        self.assertIn("待确认超7天", summary["bark_body"])
+        self.assertIn("请补快照", summary["notion_block"])
 
     def test_analyze_recent_trades_fifo_lockup_domestic_vs_qdii(self) -> None:
         today = date(2026, 12, 25)
@@ -649,19 +651,23 @@ class FundIntradayAlertTest(unittest.TestCase):
             "008163": {"net_in_transit_amount": 500.0, "in_transit_count": 1, "penalty_free_shares": 1000.0},
         }
         evaluated = evaluate_intraday_portfolio(funds, quotes, trade_info)
-        # total = 1500 + 3500 + 3500 = 8500; 008163 = 17.6% vs 30% -> 建议买入
-        summary = build_intraday_decision_summary(evaluated, now)
+        # total = 1500 + 3500 + 3500 = 8500; 008163 = 17.6% vs 30% -> 建议买入，受周预算 ¥500 控速
+        summary = build_intraday_decision_summary(evaluated, now, daily_limits={})
         self.assertTrue(summary["has_action"])
         self.assertEqual(summary["level"], "timeSensitive")
         types_by_code = {a["fund_code"]: a for a in summary["actions"]}
         self.assertEqual(types_by_code["008163"]["type"], "rebalance_buy")
-        self.assertIn("已计入在途 +¥500", types_by_code["008163"]["text"])
+        self.assertEqual(types_by_code["008163"]["text"], "🟢 买入｜红利低波50 (008163)｜买 ¥500")
+        self.assertIn("本月已投 ¥0/¥2,000", summary["title"])
+        # 不再包含冗长解释、偏离范围、备注和 URL
+        self.assertNotIn("偏离范围", summary["bark_body"])
+        self.assertNotIn("备注:", summary["bark_body"])
+        self.assertNotIn("查看详情", summary["bark_body"])
         # 022459 偏离 +6.2% (>= +5%) -> 大跌但被纪律抑制，不得触发加仓！
         self.assertNotIn("022459", types_by_code)
-        self.assertIn("虽大跌但桶已超配/高估，按纪律忍住不加", summary["bark_body"])
         self.assertNotIn("021457", types_by_code)
 
-        # 场景 B: 平衡态大跌，分别验证有 monthly_dca 与无 monthly_dca（绝不编造金额）
+        # 场景 B: 平衡态大跌，有 monthly_dca 按月定投÷4×倍率；无 monthly_dca 按 ¥2,000×目标占比÷4×倍率
         funds_bal = [
             {
                 "page_id": "p-a",
@@ -695,25 +701,22 @@ class FundIntradayAlertTest(unittest.TestCase):
             "021457": {"est_nav": 1.0, "est_rate": -2.0},
         }
         eval_bal = evaluate_intraday_portfolio(funds_bal, quotes_bal)
-        sum_bal = build_intraday_decision_summary(eval_bal, now)
+        sum_bal = build_intraday_decision_summary(eval_bal, now, daily_limits={})
         act_bal = {a["fund_code"]: a for a in sum_bal["actions"]}
         # 低估平衡态倍率 150%，(2000/4)*1.5 = 750
         self.assertEqual(act_bal["022459"]["type"], "tactical_buy")
         self.assertEqual(act_bal["022459"]["amount"], 750.0)
-        self.assertIn("¥750", act_bal["022459"]["text"])
-        # 无月定投基数：amount=None，无 ¥ 金额，明确提示
+        self.assertEqual(act_bal["022459"]["text"], "🟢 买入｜中证A500 (022459)｜买 ¥750")
+        # 无月定投基数时自动按总预算兜底：(2000 * 0.5 / 4) * 1.0 = 250
         self.assertEqual(act_bal["021457"]["type"], "tactical_buy")
-        self.assertIsNone(act_bal["021457"]["amount"])
-        self.assertEqual(act_bal["021457"]["multiplier"], "100%")
-        self.assertIn("Notion 未配置月定投基数", act_bal["021457"]["text"])
-        self.assertNotIn("¥", act_bal["021457"]["text"])
+        self.assertEqual(act_bal["021457"]["amount"], 250.0)
+        self.assertEqual(act_bal["021457"]["text"], "🟢 买入｜港股红利 (021457)｜买 ¥250")
 
         # 场景 C: 估值「高估」即使未超配也抑制战术加仓
         funds_bal[1]["valuation_signal"] = "高估"
         eval_hv = evaluate_intraday_portfolio(funds_bal, quotes_bal)
-        sum_hv = build_intraday_decision_summary(eval_hv, now)
+        sum_hv = build_intraday_decision_summary(eval_hv, now, daily_limits={})
         self.assertNotIn("021457", {a["fund_code"] for a in sum_hv["actions"]})
-        self.assertIn("虽大跌但桶已超配/高估，按纪律忍住不加", sum_hv["bark_body"])
 
     def test_tiered_stop_profit_standalone_and_shared_bucket(self) -> None:
         now = datetime(2026, 12, 25, 14, 35, tzinfo=CST)
@@ -758,25 +761,34 @@ class FundIntradayAlertTest(unittest.TestCase):
         self.assertEqual(ev_edge["008163"]["suggestion"], "持有")
         self.assertEqual(ev_edge["008163"]["dca_suggestion"], "暂停")
 
-        # +6% 且「高估」-> 建议卖出 + 暂停 + FIFO 免罚上限与免责声明
+        # +6% 且「高估」：
+        #   默认方案 A（allow_core_sell=False）：主线不赎回，保持「持有」+「暂停」
         funds_soft[0]["shares"] = 5600.0
         funds_soft[0]["valuation_signal"] = "高估"
         funds_soft[1]["shares"] = 4400.0
+        ev_scheme_a = {x["fund_code"]: x for x in evaluate_intraday_portfolio(funds_soft, {})}
+        self.assertEqual(ev_scheme_a["008163"]["suggestion"], "持有")
+        self.assertEqual(ev_scheme_a["008163"]["dca_suggestion"], "暂停")
+        sum_a = build_intraday_decision_summary(list(ev_scheme_a.values()), now, daily_limits={})
+        self.assertEqual([a for a in sum_a["actions"] if a["type"] == "rebalance_sell"], [])
+
+        #   方案 B（allow_core_sell=True）：建议卖出 + 暂停，输出直接可填支付宝的份数与约合金额
         ev_hv = evaluate_intraday_portfolio(
             funds_soft,
             {},
             {"008163": {"locked_confirmed_shares": 600.0, "penalty_free_shares": 5000.0}},
+            allow_core_sell=True,
         )
         ev_hv_map = {x["fund_code"]: x for x in ev_hv}
         self.assertEqual(ev_hv_map["008163"]["suggestion"], "建议卖出")
         self.assertEqual(ev_hv_map["008163"]["dca_suggestion"], "暂停")
-        sum_hv = build_intraday_decision_summary(ev_hv, now)
+        sum_hv = build_intraday_decision_summary(ev_hv, now, daily_limits={})
         sell_action = next(a for a in sum_hv["actions"] if a["type"] == "rebalance_sell")
-        self.assertIn("免罚安全赎回上限 5000.00 份", sell_action["text"])
-        self.assertIn("锁定 600.00 份", sell_action["text"])
-        self.assertIn("基于已入库流水测算，赎回前请核对支付宝费率页", sell_action["text"])
+        self.assertEqual(sell_action["text"], "🔴 减仓｜红利低波50 (008163)｜部分卖出 600.00 份（约 ¥600）")
+        # 买单排在卖单前面
+        self.assertEqual(sum_hv["actions"][0]["type"], "rebalance_buy")
 
-        # >= +8% 硬超配 + 共享桶合并卖出与买单去重
+        # >= +8% 硬超配 + 共享桶（方案 B 下逐行输出免罚份数与约合金额）
         shared_funds = [
             {
                 "page_id": "p-old",
@@ -823,16 +835,20 @@ class FundIntradayAlertTest(unittest.TestCase):
                 "160213": {"locked_confirmed_shares": 0.0, "penalty_free_shares": 3000.0},
                 "022525": {"locked_confirmed_shares": 200.0, "penalty_free_shares": 2600.0},
             },
+            allow_core_sell=True,
         )
         ev_sh_map = {x["fund_code"]: x for x in ev_shared}
         self.assertEqual(ev_sh_map["160213"]["suggestion"], "建议卖出")
         self.assertEqual(ev_sh_map["022525"]["suggestion"], "建议卖出")
         self.assertEqual(ev_sh_map["022525"]["dca_suggestion"], "暂停")
-        sum_shared = build_intraday_decision_summary(ev_shared, now)
+        sum_shared = build_intraday_decision_summary(ev_shared, now, daily_limits={})
         sell_actions = [a for a in sum_shared["actions"] if a["type"] == "rebalance_sell"]
-        self.assertEqual(len(sell_actions), 1)
-        self.assertIn("国泰纳指老", sell_actions[0]["text"])
-        self.assertIn("天弘纳指新", sell_actions[0]["text"])
+        self.assertEqual(len(sell_actions), 2)
+        sell_texts = "\n".join(a["text"] for a in sell_actions)
+        self.assertIn("国泰纳指老 (160213)", sell_texts)
+        self.assertIn("天弘纳指新 (022525)", sell_texts)
+        self.assertIn("部分卖出", sell_texts)
+        self.assertIn("约 ¥", sell_texts)
 
     def test_satellite_exit_quiet_vs_ring(self) -> None:
         now = datetime(2026, 12, 25, 14, 35, tzinfo=CST)
@@ -862,17 +878,18 @@ class FundIntradayAlertTest(unittest.TestCase):
                 "valuation_signal": "暂无",
             },
         ]
-        # 1) 下跌 -> 静默 passive
+        # 1) 下跌 -> 静默 passive，不汇报静默观察
         ev_down = evaluate_intraday_portfolio(
             funds,
             {"025491": {"est_nav": 1.0, "est_rate": -0.5}},
             {"025491": {"locked_confirmed_shares": 0.0, "penalty_free_shares": 500.0}},
         )
-        s_down = build_intraday_decision_summary(ev_down, now)
+        s_down = build_intraday_decision_summary(ev_down, now, daily_limits={})
         self.assertFalse(s_down["has_action"])
         self.assertEqual(s_down["level"], "passive")
-        self.assertEqual(s_down["title"], "【14:35巡检】今日无操作，继续躺平")
-        self.assertIn("卫星清退", s_down["bark_body"])
+        self.assertEqual(s_down["title"], "【14:35巡检】今日无操作")
+        self.assertNotIn("025491", s_down["bark_body"])
+        self.assertNotIn("静默", s_down["bark_body"])
 
         # 2) 小涨但仍锁定 -> 静默 passive
         ev_locked = evaluate_intraday_portfolio(
@@ -880,39 +897,39 @@ class FundIntradayAlertTest(unittest.TestCase):
             {"025491": {"est_nav": 1.0, "est_rate": 0.4}},
             {"025491": {"locked_confirmed_shares": 100.0, "penalty_free_shares": 400.0}},
         )
-        s_locked = build_intraday_decision_summary(ev_locked, now)
+        s_locked = build_intraday_decision_summary(ev_locked, now, daily_limits={})
         self.assertFalse(s_locked["has_action"])
         self.assertEqual(s_locked["level"], "passive")
+        self.assertNotIn("025491", s_locked["bark_body"])
 
-        # 3) 冲高 >= 阈值（即使仍有锁定）-> 响铃 timeSensitive + 提示免罚上限
+        # 3) 冲高 >= 阈值（仍有锁定份额）-> 响铃 timeSensitive + 「减仓 / 部分卖出 ... （约 ¥...）」
         ev_surge = evaluate_intraday_portfolio(
             funds,
             {"025491": {"est_nav": 1.0, "est_rate": 1.8}},
             {"025491": {"locked_confirmed_shares": 100.0, "penalty_free_shares": 400.0}},
         )
-        s_surge = build_intraday_decision_summary(ev_surge, now)
+        s_surge = build_intraday_decision_summary(ev_surge, now, daily_limits={})
         self.assertTrue(s_surge["has_action"])
         self.assertEqual(s_surge["level"], "timeSensitive")
-        self.assertIn("400.00 份", s_surge["actions"][0]["text"])
-        self.assertIn("基于已入库流水测算，赎回前请核对支付宝费率页", s_surge["actions"][0]["text"])
+        self.assertEqual(s_surge["actions"][0]["text"], "🔴 减仓｜平安卫星C (025491)｜部分卖出 400.00 份（约 ¥400）")
 
-        # 4) 全解锁且飘红 (+0.2%) -> 响铃 timeSensitive
+        # 4) 全解锁且飘红 (+0.2%) -> 响铃 timeSensitive + 「清仓 / 全部卖出 ... （约 ¥...）」
         ev_green = evaluate_intraday_portfolio(
             funds,
             {"025491": {"est_nav": 1.0, "est_rate": 0.2}},
             {"025491": {"locked_confirmed_shares": 0.0, "penalty_free_shares": 500.0}},
         )
-        s_green = build_intraday_decision_summary(ev_green, now)
+        s_green = build_intraday_decision_summary(ev_green, now, daily_limits={})
         self.assertTrue(s_green["has_action"])
         self.assertEqual(s_green["level"], "timeSensitive")
-        self.assertIn("已全解锁且飘红", s_green["actions"][0]["text"])
+        self.assertEqual(s_green["actions"][0]["text"], "🔴 清仓｜平安卫星C (025491)｜全部卖出 500.00 份（约 ¥500）")
 
     def test_build_alert_message_backward_compat_and_context(self) -> None:
         _, body_plain = build_alert_message(
             "中证A500", "022459", -1.8, 1.5, 1.05, "2026-12-25 13:30:00", "场内ETF"
         )
         self.assertIn("关注是否符合你的分批买入或定投加仓计划", body_plain)
-        self.assertNotIn("桶仓位(预估)", body_plain)
+        self.assertNotIn("仓位:", body_plain)
 
         ctx = {
             "target_pct": 0.30,
@@ -933,9 +950,9 @@ class FundIntradayAlertTest(unittest.TestCase):
         _, body_ctx = build_alert_message(
             "中证A500", "022459", -1.8, 1.5, 1.05, "2026-12-25 13:30:00", "场内ETF", decision_ctx=ctx
         )
-        self.assertIn("桶仓位(预估): 36.0% / 目标 30.0% (偏离 +6.0%)", body_ctx)
-        self.assertIn("估值/定投: 正常 | 定投倍率 暂停", body_ctx)
-        self.assertIn("虽大跌但桶已超配/高估，按纪律忍住不加", body_ctx)
+        self.assertIn("仓位: 36.0% / 30.0% (+6.0%) | 正常", body_ctx)
+        self.assertIn("已超配/高估，按纪律不加", body_ctx)
+        self.assertEqual(len(body_ctx.splitlines()), 3)
 
     @patch("fund_intraday_alert.requests.get")
     def test_send_bark_alert_passive_level_and_group(self, mock_get: MagicMock) -> None:
@@ -945,7 +962,7 @@ class FundIntradayAlertTest(unittest.TestCase):
         mock_get.return_value = mock_resp
 
         with patch("fund_intraday_alert.BARK_URL", "https://bark.example.com/TEST_KEY/Body"):
-            ok = send_bark_alert("【14:35巡检】今日无操作，继续躺平", "正文", level="passive", group="基金截单决策")
+            ok = send_bark_alert("【14:35巡检】今日无操作", "正文", level="passive", group="基金截单决策")
         self.assertTrue(ok)
         params = mock_get.call_args[1]["params"]
         self.assertEqual(params["level"], "passive")
@@ -1002,11 +1019,9 @@ class FundIntradayAlertTest(unittest.TestCase):
         mock_patch.return_value = patch_ok
 
         new_block = "\n".join([
-            INTRADAY_DECISION_START,
             "———————————————————————————",
             "🎯 午盘截单决策 2026-12-25 14:35：",
-            "• 今日无操作，继续躺平",
-            INTRADAY_DECISION_END,
+            "五桶偏离均在阈值内，继续躺平。",
         ])
         with patch("fund_intraday_alert.NOTION_TOKEN", "test-token"):
             ok = sync_notion_intraday_decision(new_block, "2026-12-25")
@@ -1017,12 +1032,12 @@ class FundIntradayAlertTest(unittest.TestCase):
         db_content = mock_patch.call_args_list[0][1]["json"]["description"][0]["text"]["content"]
         self.assertIn("🎯 长期投资配置方案：", db_content)
         self.assertIn(MARKET_CALLOUT_MARKER, db_content)
-        self.assertEqual(db_content.count(INTRADAY_DECISION_START), 1)
-        self.assertEqual(db_content.count(INTRADAY_DECISION_END), 1)
+        self.assertNotIn(INTRADAY_DECISION_START, db_content)
+        self.assertNotIn(INTRADAY_DECISION_END, db_content)
         self.assertNotIn("旧决策内容", db_content)
         self.assertIn("🎯 午盘截单决策 2026-12-25 14:35：", db_content)
         self.assertIn("📊 市场温度 2026-12-24：", db_content)
-        self.assertLess(db_content.index(INTRADAY_DECISION_END), db_content.index("📊 市场温度 2026-12-24："))
+        self.assertLess(db_content.index("🎯 午盘截单决策 2026-12-25 14:35："), db_content.index("📊 市场温度 2026-12-24："))
         self.assertLess(len(db_content), 1850)
 
         page_url = mock_patch.call_args_list[1][0][0]
@@ -1042,13 +1057,11 @@ class FundIntradayAlertTest(unittest.TestCase):
         mock_get.side_effect = [db_get, children_404]
         mock_patch.return_value = MagicMock(status_code=200)
 
-        huge_lines = [f"• 决策条目 {i} " + ("长文本" * 20) for i in range(40)]
+        huge_lines = [f"🟢 买｜基金{i} (00000{i})｜" + ("长文本" * 20) for i in range(40)]
         huge_block = "\n".join([
-            INTRADAY_DECISION_START,
             "———————————————————————————",
             "🎯 午盘截单决策 2026-12-25 14:35：",
             *huge_lines,
-            INTRADAY_DECISION_END,
         ])
         with patch("fund_intraday_alert.NOTION_TOKEN", "test-token"):
             ok = sync_notion_intraday_decision(huge_block, "2026-12-25")
@@ -1058,8 +1071,9 @@ class FundIntradayAlertTest(unittest.TestCase):
         written = mock_patch.call_args[1]["json"]["description"][0]["text"]["content"]
         self.assertLess(len(written), 1850)
         self.assertIn(DEFAULT_STRATEGY_DESCRIPTION.splitlines()[0], written)
-        self.assertIn(INTRADAY_DECISION_START, written)
-        self.assertIn(INTRADAY_DECISION_END, written)
+        self.assertNotIn(INTRADAY_DECISION_START, written)
+        self.assertNotIn(INTRADAY_DECISION_END, written)
+        self.assertIn("🎯 午盘截单决策 2026-12-25 14:35：", written)
         self.assertIn("…(已截断)", written)
 
     @patch("fund_intraday_alert.requests.get")
@@ -1150,6 +1164,337 @@ class FundIntradayAlertTest(unittest.TestCase):
         self.assertEqual(mock_bark.call_args[1]["group"], "基金截单决策")
         saved_state = mock_save.call_args[0][0]
         self.assertEqual(saved_state["decision_summary"]["date"], "2026-12-25")
+
+    def test_shorten_fund_name_variants(self) -> None:
+        cases = {
+            "天弘纳斯达克100指数发起(QDII)D": "天弘纳指100D",
+            "南方标普红利低波50ETF联接A": "南方标普红利50A",
+            "易方达恒生港股通红利低波动ETF联接A": "易方达港股通红利A",
+            "华夏纯债债券A": "华夏纯债A",
+            "南方中证银行ETF发起联接A": "南方中证银行A",
+            "易方达中证A500ETF联接A": "易方达中证A500A",
+            "国泰纳斯达克100指数(QDII)": "国泰纳指100",
+            "平安中证卫星产业ETF联接C": "平安中证卫星产业C",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(shorten_fund_name(raw), expected, msg=raw)
+
+    def test_parse_daily_limit_from_html_and_defaults(self) -> None:
+        html_10 = "<div>交易状态：限大额（单日累计购买上限10.00元）&nbsp;开放赎回 购买手续费：1.20%</div>"
+        self.assertEqual(parse_daily_limit_from_html(html_10, code="016452"), 10.0)
+
+        html_wan = "<div>交易状态：限大额（单日累计购买上限1.5万元）开放赎回 成立日期：2020</div>"
+        self.assertEqual(parse_daily_limit_from_html(html_wan, code="008163"), 15000.0)
+
+        html_open = "<div>交易状态：开放申购 开放赎回 购买手续费：0.12%</div>"
+        self.assertIsNone(parse_daily_limit_from_html(html_open, code="022459"))
+
+        # 支付宝专享 D 类 022525：东财页面可能提示暂停，仍回退默认 ¥100 兜底
+        html_d = "<div>交易状态：限大额 暂停申购 开放赎回 购买手续费：--</div>"
+        self.assertEqual(parse_daily_limit_from_html(html_d, code="022525"), 100.0)
+        # 普通暂停申购基金返回 0.0
+        self.assertEqual(parse_daily_limit_from_html(html_d, code="999999"), 0.0)
+
+    def test_daily_purchase_limit_caps_and_deducts_today_buy(self) -> None:
+        today = date(2026, 12, 25)
+        now = datetime(2026, 12, 25, 14, 35, tzinfo=CST)
+        funds = [
+            {
+                "page_id": "p-qdii",
+                "fund_code": "022525",
+                "fund_name": "天弘纳斯达克100指数发起(QDII)D",
+                "asset_layer": "股票层",
+                "role": "美股科技",
+                "shares": 100.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+                "monthly_dca": 0.0,
+                "daily_limit": None,
+            },
+            {
+                "page_id": "p-bond",
+                "fund_code": "000015",
+                "fund_name": "华夏纯债债券A",
+                "asset_layer": "债券层",
+                "role": "稳定收益",
+                "shares": 3000.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+                "monthly_dca": 0.0,
+                "daily_limit": None,
+            },
+        ]
+        # 1) 默认 ¥100 限额封顶
+        ev = evaluate_intraday_portfolio(funds, {})
+        summary = build_intraday_decision_summary(ev, now, daily_limits={})
+        buy_action = next(a for a in summary["actions"] if a["fund_code"] == "022525")
+        self.assertEqual(buy_action["amount"], 100.0)
+        self.assertTrue(buy_action["capped"])
+        self.assertEqual(buy_action["text"], "🟢 买入｜天弘纳指100D (022525)｜买 ¥100（今日限额）")
+
+        # 2) 当日已买 ¥60 -> 剩余额度 ¥40
+        trades = [
+            self._make_trade_page("p-qdii", "买入", "待确认", "2026-12-25", amount=-60.0, pending_amount=60.0),
+        ]
+        info = analyze_recent_trades(funds, trades, {}, today)
+        self.assertEqual(info["022525"]["today_buy_amount"], 60.0)
+        ev2 = evaluate_intraday_portfolio(funds, {}, info)
+        sum2 = build_intraday_decision_summary(ev2, now, daily_limits={}, portfolio_trade_meta=info.get("__portfolio__"))
+        buy2 = next(a for a in sum2["actions"] if a["fund_code"] == "022525")
+        self.assertEqual(buy2["amount"], 40.0)
+        self.assertEqual(buy2["text"], "🟢 买入｜天弘纳指100D (022525)｜买 ¥40（今日限额）")
+
+        # 3) 当日已买 ¥100 -> 剩余额度 0，自动跳过买单
+        trades_full = [
+            self._make_trade_page("p-qdii", "买入", "待确认", "2026-12-25", amount=-100.0, pending_amount=100.0),
+        ]
+        info_full = analyze_recent_trades(funds, trades_full, {}, today)
+        ev3 = evaluate_intraday_portfolio(funds, {}, info_full)
+        sum3 = build_intraday_decision_summary(ev3, now, daily_limits={}, portfolio_trade_meta=info_full.get("__portfolio__"))
+        self.assertNotIn("022525", {a["fund_code"] for a in sum3["actions"]})
+
+        # 4) Notion「单日限额」覆盖默认值（单桶周预算上限 ¥500 -> 买 ¥500，未撞上单日限额时无限额字样）
+        funds[0]["daily_limit"] = 500.0
+        ev4 = evaluate_intraday_portfolio(funds, {})
+        sum4 = build_intraday_decision_summary(ev4, now, daily_limits={})
+        buy4 = next(a for a in sum4["actions"] if a["fund_code"] == "022525")
+        self.assertEqual(buy4["amount"], 500.0)
+        self.assertEqual(buy4["text"], "🟢 买入｜天弘纳指100D (022525)｜买 ¥500")
+
+        # 5) 提高周预算至 ¥800 时撞上 Notion 单日限额 ¥500 -> 标记（今日限额）
+        sum5 = build_intraday_decision_summary(ev4, now, daily_limits={}, weekly_budget=800.0)
+        buy5 = next(a for a in sum5["actions"] if a["fund_code"] == "022525")
+        self.assertEqual(buy5["amount"], 500.0)
+        self.assertEqual(buy5["text"], "🟢 买入｜天弘纳指100D (022525)｜买 ¥500（今日限额）")
+
+    def test_monthly_and_weekly_budget_pacing_no_crumbs(self) -> None:
+        # 2026-12-22 为周二（本周一为 2026-12-21）
+        now_mon = datetime(2026, 12, 21, 14, 35, tzinfo=CST)
+        now_tue = datetime(2026, 12, 22, 14, 35, tzinfo=CST)
+        now_wed = datetime(2026, 12, 23, 14, 35, tzinfo=CST)
+        funds = [
+            {
+                "page_id": "p-ndx",
+                "fund_code": "022525",
+                "fund_name": "天弘纳斯达克100指数发起(QDII)D",
+                "asset_layer": "股票层",
+                "role": "美股科技",
+                "shares": 100.0,
+                "target_ratio": 0.30,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+                "daily_limit": None,
+            },
+            {
+                "page_id": "p-sp",
+                "fund_code": "008163",
+                "fund_name": "南方标普红利低波50ETF联接A",
+                "asset_layer": "股票层",
+                "role": "A股红利",
+                "shares": 100.0,
+                "target_ratio": 0.30,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+                "daily_limit": None,
+            },
+            {
+                "page_id": "p-bond",
+                "fund_code": "000015",
+                "fund_name": "华夏纯债债券A",
+                "asset_layer": "债券层",
+                "role": "稳定收益",
+                "shares": 4800.0,
+                "target_ratio": 0.40,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+                "daily_limit": None,
+            },
+        ]
+        # 周一（本周/本月均已买 0）：两个等缺口低配桶各分 ¥250，022525 受限于 ¥100，008163 一次性买 ¥250
+        ev_mon = evaluate_intraday_portfolio(funds, {})
+        sum_mon = build_intraday_decision_summary(ev_mon, now_mon, daily_limits={})
+        by_mon = {a["fund_code"]: a for a in sum_mon["actions"]}
+        self.assertEqual(by_mon["022525"]["text"], "🟢 买入｜天弘纳指100D (022525)｜买 ¥100（今日限额）")
+        self.assertEqual(by_mon["008163"]["text"], "🟢 买入｜南方标普红利50A (008163)｜买 ¥250")
+
+        # 周二（008163 周一已买 ¥250，022525 已买 ¥100）：008163 跳过（不碎买），022525 续买 ¥100
+        trades_tue = [
+            self._make_trade_page("p-sp", "买入", "已确认", "2026-12-21", amount=-250.0),
+            self._make_trade_page("p-ndx", "买入", "已确认", "2026-12-21", amount=-100.0),
+        ]
+        info_tue = analyze_recent_trades(funds, trades_tue, {}, now_tue.date())
+        ev_tue = evaluate_intraday_portfolio(funds, {}, info_tue)
+        sum_tue = build_intraday_decision_summary(
+            ev_tue, now_tue, daily_limits={}, portfolio_trade_meta=info_tue.get("__portfolio__")
+        )
+        by_tue = {a["fund_code"]: a for a in sum_tue["actions"]}
+        self.assertNotIn("008163", by_tue)
+        self.assertEqual(by_tue["022525"]["text"], "🟢 买入｜天弘纳指100D (022525)｜买 ¥100（今日限额）")
+
+        # 周三（022525 本周已买 ¥200，剩余 ¥50）：补完最后 ¥50（未触及单日 ¥100 限额）
+        trades_wed = trades_tue + [
+            self._make_trade_page("p-ndx", "买入", "已确认", "2026-12-22", amount=-100.0),
+        ]
+        info_wed = analyze_recent_trades(funds, trades_wed, {}, now_wed.date())
+        ev_wed = evaluate_intraday_portfolio(funds, {}, info_wed)
+        sum_wed = build_intraday_decision_summary(
+            ev_wed, now_wed, daily_limits={}, portfolio_trade_meta=info_wed.get("__portfolio__")
+        )
+        by_wed = {a["fund_code"]: a for a in sum_wed["actions"]}
+        self.assertEqual(by_wed["022525"]["text"], "🟢 买入｜天弘纳指100D (022525)｜买 ¥50")
+
+    def test_monthly_budget_cap_counts_unlisted_funds_and_stops(self) -> None:
+        now = datetime(2026, 12, 25, 14, 35, tzinfo=CST)
+        funds = [
+            {
+                "page_id": "p-sp",
+                "fund_code": "008163",
+                "fund_name": "南方标普红利低波50ETF联接A",
+                "asset_layer": "股票层",
+                "role": "A股红利",
+                "shares": 100.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+            },
+            {
+                "page_id": "p-bond",
+                "fund_code": "000015",
+                "fund_name": "华夏纯债债券A",
+                "asset_layer": "债券层",
+                "role": "稳定收益",
+                "shares": 4000.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+            },
+        ]
+        # 包含不在活跃列表里的历史基金（p-cleared）本月已买 ¥1,850 + 活跃 ¥150 = ¥2,000 -> 额度已满停买
+        trades = [
+            self._make_trade_page("p-cleared", "买入", "已确认", "2026-12-03", amount=-1850.0),
+            self._make_trade_page("p-sp", "买入", "已确认", "2026-12-10", amount=-150.0),
+        ]
+        info = analyze_recent_trades(funds, trades, {}, now.date())
+        self.assertEqual(info["__portfolio__"]["total_month_bought"], 2000.0)
+        ev = evaluate_intraday_portfolio(funds, {}, info)
+        summary = build_intraday_decision_summary(
+            ev, now, daily_limits={}, portfolio_trade_meta=info.get("__portfolio__")
+        )
+        self.assertFalse(summary["has_action"])
+        self.assertEqual(summary["level"], "passive")
+        self.assertEqual(summary["title"], "【14:35巡检】今日无操作（本月额度已满）")
+        self.assertIn("本月已投 ¥2,000/¥2,000", summary["bark_body"])
+
+    def test_rebalance_sell_skips_when_fully_locked_in_7d_window(self) -> None:
+        now = datetime(2026, 12, 25, 14, 35, tzinfo=CST)
+        funds = [
+            {
+                "page_id": "p-a",
+                "fund_code": "008163",
+                "fund_name": "南方标普红利低波50ETF联接A",
+                "asset_layer": "股票层",
+                "role": "A股红利",
+                "shares": 6000.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 2.0,
+                "valuation_signal": "高估",
+            },
+            {
+                "page_id": "p-b",
+                "fund_code": "000015",
+                "fund_name": "华夏纯债债券A",
+                "asset_layer": "债券层",
+                "role": "稳定收益",
+                "shares": 4000.0,
+                "target_ratio": 0.50,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "正常",
+            },
+        ]
+        # 全部份额锁定，penalty_free_shares = 0 -> 即使在方案 B 下也不得生成卖单
+        ev = evaluate_intraday_portfolio(
+            funds,
+            {},
+            {"008163": {"locked_confirmed_shares": 6000.0, "penalty_free_shares": 0.0}},
+            allow_core_sell=True,
+        )
+        summary = build_intraday_decision_summary(ev, now, daily_limits={})
+        self.assertNotIn("008163", {a["fund_code"] for a in summary["actions"]})
+
+    @patch("fund_intraday_alert.save_state")
+    @patch("fund_intraday_alert.send_bark_alert", return_value=True)
+    @patch("fund_intraday_alert.load_state", return_value={})
+    @patch("fund_intraday_alert.fetch_recent_trades")
+    @patch("fund_intraday_alert.export_quotes_snapshot")
+    @patch("fund_intraday_alert.fetch_realtime_quotes")
+    @patch("fund_intraday_alert.get_notion_funds")
+    @patch("fund_intraday_alert.is_cn_trade_day", return_value=True)
+    def test_main_mutes_satellite_exit_down_and_locked_up_alerts(
+        self,
+        _mock_day: MagicMock,
+        mock_funds: MagicMock,
+        mock_quotes: MagicMock,
+        _mock_export: MagicMock,
+        mock_trades: MagicMock,
+        _mock_load: MagicMock,
+        mock_bark: MagicMock,
+        _mock_save: MagicMock,
+    ) -> None:
+        fake_now = datetime(2026, 12, 25, 13, 30, tzinfo=CST)
+
+        class FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now
+
+        mock_funds.return_value = [
+            {
+                "page_id": "p-sat-down",
+                "fund_code": "025491",
+                "fund_name": "平安中证卫星产业ETF联接C",
+                "asset_layer": "股票层",
+                "role": "卫星清退",
+                "shares": 500.0,
+                "target_ratio": 0.0,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "暂无",
+            },
+            {
+                "page_id": "p-sat-lock",
+                "fund_code": "018463",
+                "fund_name": "德邦稳盈增长灵活配置混合C",
+                "asset_layer": "股票层",
+                "role": "卫星清退",
+                "shares": 500.0,
+                "target_ratio": 0.0,
+                "has_target": True,
+                "prev_nav": 1.0,
+                "valuation_signal": "暂无",
+            },
+        ]
+        mock_quotes.return_value = {
+            "025491": {"est_nav": 1.0, "est_rate": -1.8, "gztime": "2026-12-25 13:29:00", "is_domestic_live": True},
+            "018463": {"est_nav": 1.0, "est_rate": 2.2, "gztime": "2026-12-25 13:29:00", "is_domestic_live": True},
+        }
+        # 018463 全部 500 份在 7 天锁定期内
+        mock_trades.return_value = [
+            self._make_trade_page("p-sat-lock", "买入", "已确认", "2026-12-23", amount=-500.0, share_delta=500.0, confirm_date="2026-12-24"),
+        ]
+        with patch("fund_intraday_alert.datetime", FrozenDateTime), patch("fund_intraday_alert.FORCE_DECISION_SUMMARY", False):
+            main()
+        mock_bark.assert_not_called()
 
 
 if __name__ == "__main__":

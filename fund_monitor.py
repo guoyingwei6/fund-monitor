@@ -24,8 +24,10 @@ PAGES_URL = os.environ.get("PAGES_URL", "https://guoyingwei6.github.io/fund-moni
 # 再平衡触发阈值：实际配比偏离目标超过此值时触发建议
 # 例如 0.05 = 5%（目标30%，实际>35%或<25%时触发）
 REBALANCE_THRESHOLD = float(os.environ.get("REBALANCE_THRESHOLD", "0.05"))
-# 硬超配止盈阈值：偏离目标达到此值时，无论估值如何都触发「建议卖出」
+# 硬超配止盈阈值：仅在 CORE_SELL_ENABLED=true（方案 B）时触发主线「建议卖出」
 HARD_OVERWEIGHT_THRESHOLD = float(os.environ.get("HARD_OVERWEIGHT_THRESHOLD", "0.08"))
+# 方案 A（默认关闭）：主线五桶仅通过「暂停买入」做增量再平衡，不主动建议赎回底仓；设为 true 启用主线止盈卖出
+CORE_SELL_ENABLED = os.environ.get("CORE_SELL_ENABLED", "false").lower() in ("1", "true", "yes")
 
 # Notion 顶部说明区标记（与 fund_intraday_alert.py 保持一致）
 MARKET_CALLOUT_MARKER = "<!-- MARKET_CALLOUT -->"
@@ -269,6 +271,8 @@ def ensure_notion_schema() -> None:
                 ]
             }
         }
+    if "单日限额" not in props:
+        additions["单日限额"] = {"number": {"format": "number"}}
 
     if additions:
         patch = requests.patch(
@@ -1239,27 +1243,70 @@ def sync_parent_page_strategy_callout(content: str) -> None:
 
 
 def _strip_intraday_decision_blocks(text: str) -> str:
-    """移除文本中的午盘截单决策标记块，避免污染长期策略说明。"""
+    """移除文本中的午盘截单决策区块（兼容旧版注释标记与新版分隔线区块），避免污染长期策略说明。"""
     pattern = re.compile(
-        re.escape(INTRADAY_DECISION_START) + r".*?" + re.escape(INTRADAY_DECISION_END),
+        re.escape(INTRADAY_DECISION_START) + r".*?" + re.escape(INTRADAY_DECISION_END) + r"\n?",
         re.DOTALL,
     )
-    return pattern.sub("", text)
+    cleaned = pattern.sub("", text or "")
+    lines = cleaned.splitlines()
+    kept: list[str] = []
+    skipping = False
+    for line in lines:
+        stripped = line.strip()
+        if not skipping and stripped.startswith("🎯 午盘截单决策"):
+            # 若上一行是紧贴决策标题的分隔线，一并移除
+            if kept and kept[-1].strip().startswith("———"):
+                kept.pop()
+            skipping = True
+            continue
+        if skipping:
+            if stripped.startswith("———") or stripped.startswith("📊 市场温度") or stripped == MARKET_CALLOUT_MARKER:
+                skipping = False
+                kept.append(line)
+            continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def _extract_same_day_intraday_decision(existing_desc: str, today: str) -> str:
-    """提取当日午盘截单决策块；若属于历史日期或缺失则返回空字符串。"""
+    """提取当日午盘截单决策块（去除外露 HTML 注释标记）；若属于历史日期或缺失则返回空字符串。"""
+    text = existing_desc or ""
     pattern = re.compile(
         re.escape(INTRADAY_DECISION_START) + r".*?" + re.escape(INTRADAY_DECISION_END),
         re.DOTALL,
     )
-    match = pattern.search(existing_desc or "")
-    if not match:
+    match = pattern.search(text)
+    if match:
+        raw_lines = [
+            line for line in match.group(0).splitlines()
+            if line.strip() not in (INTRADAY_DECISION_START, INTRADAY_DECISION_END)
+        ]
+        block = "\n".join(raw_lines).strip()
+        if f"🎯 午盘截单决策 {today}" in block:
+            if not block.startswith("———"):
+                block = f"———————————————————————————\n{block}"
+            return block
         return ""
-    block = match.group(0).strip()
-    if f"🎯 午盘截单决策 {today}" in block:
-        return block
-    return ""
+
+    # 兼容新版无 HTML 注释标记的分隔线区块
+    lines = text.splitlines()
+    start_idx = next(
+        (i for i, line in enumerate(lines) if line.strip().startswith(f"🎯 午盘截单决策 {today}")),
+        None,
+    )
+    if start_idx is None:
+        return ""
+    end_idx = len(lines)
+    for i in range(start_idx + 1, len(lines)):
+        stripped = lines[i].strip()
+        if stripped.startswith("———") or stripped.startswith("📊 市场温度"):
+            end_idx = i
+            break
+    body = [line for line in lines[start_idx:end_idx] if line.strip()]
+    if not body:
+        return ""
+    return "———————————————————————————\n" + "\n".join(body)
 
 
 def _fmt_pct_rank(rank: float | None) -> str:
@@ -1290,7 +1337,7 @@ def _fit_market_callout_desc(
     market_line: str,
     max_len: int = 1900,
 ) -> str:
-    """确保写入 Notion 的描述长度不超过 max_len，超限时仅裁剪决策块正文并保留完整标记与市场温度。"""
+    """确保写入 Notion 的描述长度不超过 max_len，超限时仅裁剪决策块正文并保留完整市场温度。"""
     def _assemble(decision_block: str) -> str:
         body = f"{decision_block}\n{market_line}" if decision_block else market_line
         return f"{strategy_text}\n{market_marker}\n{body}" if strategy_text else f"{market_marker}\n{body}"
@@ -1299,31 +1346,28 @@ def _fit_market_callout_desc(
     if len(full_desc) <= max_len or not preserved_decision:
         return full_desc if len(full_desc) <= max_len else full_desc[:max_len]
 
-    lines = preserved_decision.splitlines()
-    start_marker = INTRADAY_DECISION_START
-    end_marker = INTRADAY_DECISION_END
     inner_lines = [
-        line for line in lines
-        if line.strip() not in (start_marker, end_marker)
+        line for line in preserved_decision.splitlines()
+        if line.strip() not in (INTRADAY_DECISION_START, INTRADAY_DECISION_END)
     ]
     header_idx = next(
-        (i for i, line in enumerate(inner_lines) if line.startswith("🎯 午盘截单决策")),
+        (i for i, line in enumerate(inner_lines) if line.strip().startswith("🎯 午盘截单决策")),
         0,
     )
+    divider_line = "———————————————————————————"
     header_line = inner_lines[header_idx] if inner_lines else ""
     body_lines = [
         line for i, line in enumerate(inner_lines)
-        if i != header_idx
+        if i != header_idx and not line.strip().startswith("———")
     ]
     trunc_notice = "…(已截断)"
 
     def _build_decision(kept_body: list[str], hdr: str) -> str:
-        parts = [start_marker]
+        parts = [divider_line]
         if hdr:
             parts.append(hdr)
         parts.extend(kept_body)
         parts.append(trunc_notice)
-        parts.append(end_marker)
         return "\n".join(parts)
 
     kept: list[str] = []
@@ -1338,7 +1382,7 @@ def _fit_market_callout_desc(
     if len(result) <= max_len:
         return result
 
-    # 极端兜底：连表头都超出预算时裁剪表头字符，仍保证起止标记与 market_line 完整
+    # 极端兜底：连表头都超出预算时裁剪表头字符，仍保证市场温度完整
     base_len = len(_assemble(_build_decision([], "")))
     avail = max(0, max_len - base_len - 1)
     trimmed_hdr = header_line[:avail]
@@ -1546,20 +1590,25 @@ def update_market_callout(
 
 # ── 再平衡逻辑 ─────────────────────────────────────────
 
-def calculate_rebalancing(funds: list, total_value: float) -> list:
+def calculate_rebalancing(
+    funds: list,
+    total_value: float,
+    allow_core_sell: bool | None = None,
+) -> list:
     """
-    计算每只基金的再平衡建议（统一分层止盈口径）。
+    计算每只基金的再平衡建议。
 
     支持三种口径：
       1. 同一「功能定位」多基金合并桶（如存量限购 + 增量新通道同属「美股科技」且目标占比之和 > 0）：
-         按合计市值统一考核偏离；偏离 < -5% 建议买入，
-         偏离 >= +8% 或 (偏离 > +5% 且桶代表估值信号为「高估」) 时建议卖出，
-         +5% ~ +8% 且非「高估」保持「持有」（软超配仅暂停定投、不赎回）。
+         按合计市值统一考核偏离；偏离 < -5% 建议买入；
+         默认方案 A（allow_core_sell=False）：主线超配仅保持「持有」（配合定投「暂停」做增量再平衡）；
+         方案 B（allow_core_sell=True）：偏离 >= +8% 或 (偏离 > +5% 且估值「高估」) 时建议卖出。
       2. 独立基金且显式填写目标占比为 0%（如「卫星清退」旧基）：
          按只出不进纳管，有持仓即标记「建议卖出」（其它 0% 目标按 >5% 触发）。
       3. 独立常规基金 / 未填写目标占比：
-         未填为「待确认」，常规按上述统一分层止盈口径判断。
+         未填为「待确认」，常规按上述口径判断。
     """
+    core_sell = CORE_SELL_ENABLED if allow_core_sell is None else bool(allow_core_sell)
     excluded_bucket_roles = {"卫星清退", "待清退", "观察"}
     role_groups: dict[str, list[int]] = {}
     for idx, fund in enumerate(funds):
@@ -1602,7 +1651,7 @@ def calculate_rebalancing(funds: list, total_value: float) -> list:
             else:
                 bucket_val = fund.get("valuation_signal", "")
 
-            should_sell = (
+            should_sell = core_sell and (
                 group_dev_cmp >= HARD_OVERWEIGHT_THRESHOLD
                 or (group_dev_cmp > REBALANCE_THRESHOLD and bucket_val == "高估")
             )
@@ -1616,7 +1665,7 @@ def calculate_rebalancing(funds: list, total_value: float) -> list:
                 else:
                     suggestion = "持有"
                     rebalance_amount = 0.0
-                    deviation = 0.0
+                    deviation = group_deviation if group_dev_cmp >= REBALANCE_THRESHOLD else 0.0
             else:
                 weight = target_pct / group_target_pct
                 rebalance_amount = group_diff_amount * weight
@@ -1646,7 +1695,7 @@ def calculate_rebalancing(funds: list, total_value: float) -> list:
             val_sig = fund.get("valuation_signal", "")
             if dev_cmp < -REBALANCE_THRESHOLD:
                 suggestion = "建议买入"
-            elif (
+            elif core_sell and (
                 dev_cmp >= HARD_OVERWEIGHT_THRESHOLD
                 or (dev_cmp > REBALANCE_THRESHOLD and val_sig == "高估")
             ):
