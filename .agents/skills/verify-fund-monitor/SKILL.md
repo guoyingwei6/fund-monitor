@@ -28,12 +28,13 @@ description: 在离线隔离环境下验证 fund-monitor 核心脚本编译、�
 
 ## Doctor
 
-在已隔离 shell 中检查 Python 3、`requirements.txt` 依赖导入与根目录 5 个核心脚本编译（字节码写入 `$STATE/pycache`，不污染仓库）：
+在已隔离 shell 中检查 Python 3、核心轻量依赖导入与根目录 5 个核心脚本编译（字节码写入 `$STATE/pycache`，不污染仓库）：
 ```bash
 python3 --version
-python3 -c "import requests, jsonschema, akshare; print('DEPS_OK')"
+python3 -c "import requests, jsonschema; print('CORE_DEPS_OK')"
 python3 -m py_compile fund_intraday_alert.py fund_monitor.py fund_lookup.py record_trade_from_ocr.py record_trade_from_image.py
 ```
+`akshare` 未纳入默认云端冷启动（全量 74 项离线单测、`fund_intraday_alert.py`、`fund_lookup.py` 及记账脚本均不顶层依赖它），仅在修改或测试 `fund_monitor.py` 盘后 `akshare` 市场温度接口时按需执行 `pip install 'akshare>=1.12.0'`。
 
 ## Drive
 
