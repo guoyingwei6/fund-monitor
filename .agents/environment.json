@@ -1,0 +1,3 @@
+{
+  "install": "python3 -m venv \"$HOME/.venvs/fund-monitor\" && \"$HOME/.venvs/fund-monitor/bin/python\" -m pip install -r requirements.txt"
+}
